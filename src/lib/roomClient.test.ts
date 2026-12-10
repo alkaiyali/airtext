@@ -133,7 +133,9 @@ class RelaySocket {
   }
 }
 
-async function waitFor(condition: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+// Comfortably below the global testTimeout in vite.config.ts; above it,
+// slow CI runners starve the poll loop past Vitest's old 5s default.
+async function waitFor(condition: () => boolean, label: string, timeoutMs = 15_000): Promise<void> {
   const start = Date.now()
   while (!condition()) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${label}`)
@@ -196,19 +198,17 @@ describe('secure channel', () => {
     pair.a.connect()
     pair.b.connect()
     pair.open()
-    // First ECDH handshake in the file: on a loaded CI runner the cold
-    // WebCrypto path can exceed the default 5s test timeout.
-    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel', 15_000)
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
     expect(fingerprint(pair.eventsA)).toBe(fingerprint(pair.eventsB))
     pair.confirm()
 
     await pair.a.sendClipboardItem('id-9', 123, { text: 'hello phone', kind: 'text' })
-    await waitFor(() => pair.eventsB.some((event) => event.type === 'decrypted'), 'delivery', 15_000)
+    await waitFor(() => pair.eventsB.some((event) => event.type === 'decrypted'), 'delivery')
     const decrypted = pair.eventsB.find((event) => event.type === 'decrypted')
     expect(decrypted?.payload.text).toBe('hello phone')
     expect(decrypted?.payload.id).toBe('id-9')
     pair.close()
-  }, 20_000)
+  })
 
   it('clears the peer history only via a sealed, non-replayable control', async () => {
     const pair = linkedPair('AB12CD34')
