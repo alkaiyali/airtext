@@ -195,6 +195,73 @@ describe('alarms', () => {
   })
 })
 
+describe('peer tally', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function messages(socket: Fake): Array<Record<string, unknown>> {
+    return socket.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>)
+  }
+
+  it('does not count hello-less sockets, so a reconnect still reports two peers', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phoneOld = fakeSocket()
+    const stranger = fakeSocket()
+    const phoneNew = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop', resume: 'd' })
+    await say(room, phoneOld, { type: 'hello', version: 1, device: 'phone', resume: 'p' })
+    // A socket that connected but never identified (second tab mid-open,
+    // crashed tab, code holder probing): registered, but not a peer.
+    await say(room, stranger, { type: 'ping', timestamp: 1_000_000 })
+    vi.advanceTimersByTime(2_000)
+    await say(room, phoneNew, { type: 'hello', version: 1, device: 'phone', resume: 'p' })
+
+    expect(messages(phoneNew).find((m) => m.type === 'hello')?.peers).toBe(2)
+    const joined = messages(desktop).filter((m) => m.type === 'peer-joined')
+    expect(joined[joined.length - 1].peers).toBe(2)
+
+    // Reaping the stranger must not strand anyone on a stale count.
+    await room.alarm()
+    expect(stranger.closedWith).toBe('hello_timeout')
+  })
+
+  it('announces a corrected count when a broadcast drops a dead peer', async () => {
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phone = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone' })
+    desktop.send = () => { throw new Error('dead socket') }
+
+    await say(room, phone, { type: 'clipboard-item', id: 'x', sealed: 'a.b', createdAt: 1_000_000 })
+
+    const left = messages(phone).filter((m) => m.type === 'peer-left')
+    expect(left).toHaveLength(1)
+    expect(left[0].peers).toBe(1)
+  })
+
+  it('announces the departure of an identified socket shed for abuse', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phone = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone' })
+    for (let i = 0; i < 12; i += 1) {
+      await room.webSocketMessage(phone as unknown as WebSocket, '{oops')
+    }
+    expect(phone.closedWith).toBe('abuse')
+    const left = messages(desktop).filter((m) => m.type === 'peer-left')
+    expect(left).toHaveLength(1)
+    expect(left[0].peers).toBe(1)
+  })
+})
+
 describe('anti-abuse', () => {
   afterEach(() => {
     vi.useRealTimers()

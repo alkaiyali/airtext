@@ -26,9 +26,12 @@ const MAX_TEXT_LENGTH = 100_000
 // generous headroom while bounding what the relay will forward.
 export const MAX_PUBKEY_LENGTH = 256
 export const MAX_CONFIRM_LENGTH = 128
-// Sized so the largest legal client item — 100k characters of text plus a
-// 350 KB image — still fits after AES-GCM + base64 (~760 KB worst case),
-// while staying under the ~1 MiB per-frame WebSocket limit.
+// Sized to stay under the ~1 MiB per-frame WebSocket limit. The largest
+// legal client item (100k characters of text plus a 350 KB image) fits only
+// for single-byte text: 100k three-byte characters plus a max image seals to
+// ~1.02M chars, over this cap. Senders therefore check the sealed length and
+// reject oversized items (sealAndSend), so the cap is a hard frame bound,
+// not a promise that every in-limits combination transfers.
 const MAX_SEALED_LENGTH = 900_000
 // Per-session secret a client presents in hello so it can replace its own
 // still-live socket on reconnect; anyone else needs the old socket to go stale.

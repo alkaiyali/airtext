@@ -104,11 +104,32 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
   }
 }
 
-export async function loadHistory(roomId: string): Promise<ClipboardEntry[]> {
+// Every operation is a read-modify-write over the whole store, and callers
+// fire them concurrently (an incoming share saving while your own share
+// saves). Without serialisation both read the same stale snapshot and the
+// later write — which prunes keys absent from its merged set — silently
+// deletes the earlier entry. A promise-chain queue makes each operation
+// atomic with respect to the others in this tab, in call order.
+let mutationQueue: Promise<void> = Promise.resolve()
+
+function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+  const run = mutationQueue.then(operation, operation)
+  mutationQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+async function loadHistoryImpl(roomId: string): Promise<ClipboardEntry[]> {
   return visibleEntries(await readAll(), roomId)
 }
 
-export async function saveEntry(entry: ClipboardEntry, roomId: string): Promise<ClipboardEntry[]> {
+export function loadHistory(roomId: string): Promise<ClipboardEntry[]> {
+  return enqueue(() => loadHistoryImpl(roomId))
+}
+
+async function saveEntryImpl(entry: ClipboardEntry, roomId: string): Promise<ClipboardEntry[]> {
   // Stamp the room and preserve other rooms: a new session must not inherit
   // old items visibly, but rejoining an older room still finds its trail
   // until global pruning drops it.
@@ -123,15 +144,23 @@ export async function saveEntry(entry: ClipboardEntry, roomId: string): Promise<
   return mine
 }
 
-export async function deleteEntry(id: string, roomId: string): Promise<ClipboardEntry[]> {
+export function saveEntry(entry: ClipboardEntry, roomId: string): Promise<ClipboardEntry[]> {
+  return enqueue(() => saveEntryImpl(entry, roomId))
+}
+
+async function deleteEntryImpl(id: string, roomId: string): Promise<ClipboardEntry[]> {
   const all = await readAll()
   const kept = all.filter((item) => !(item.id === id && item.roomId === roomId))
   await writeChanges([], kept)
   return visibleEntries(kept, roomId)
 }
 
+export function deleteEntry(id: string, roomId: string): Promise<ClipboardEntry[]> {
+  return enqueue(() => deleteEntryImpl(id, roomId))
+}
+
 /** Clears only the given room when provided; clears everything for legacy callers. */
-export async function clearHistory(roomId?: string): Promise<ClipboardEntry[]> {
+async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
   if (!roomId) {
     if (!('indexedDB' in window)) {
       localStorage.removeItem(FALLBACK_KEY)
@@ -154,6 +183,10 @@ export async function clearHistory(roomId?: string): Promise<ClipboardEntry[]> {
   const kept = all.filter((item) => item.roomId !== roomId)
   await writeChanges([], kept)
   return []
+}
+
+export function clearHistory(roomId?: string): Promise<ClipboardEntry[]> {
+  return enqueue(() => clearHistoryImpl(roomId))
 }
 
 export function createEntry(text: string, source: ClipboardEntry['source'], image?: string): ClipboardEntry {

@@ -3,7 +3,7 @@
 // Each connection generates a fresh keypair; the room code is only the
 // rendezvous name and HKDF context — never the encryption key. A passive
 // observer (or log reader) learns nothing, old sessions stay sealed after
-// both sides leave (forward secrecy), and the 48-bit match code lets the two
+// both sides leave (forward secrecy), and the 96-bit match code lets the two
 // humans detect an active relay MITM by comparing screens.
 
 const IV_BYTES = 12

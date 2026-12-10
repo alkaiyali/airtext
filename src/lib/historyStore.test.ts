@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { normalizeHistory, visibleEntries } from './historyStore'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { clearHistory, loadHistory, normalizeHistory, saveEntry, visibleEntries } from './historyStore'
+import type { ClipboardEntry } from '../types'
 
 describe('clipboard history', () => {
   it('keeps repeated text with distinct ids (each share is its own entry)', () => {
@@ -26,6 +27,47 @@ describe('clipboard history', () => {
       { id: 'new', text: 'new', createdAt: 2, source: 'this device' },
     ])
     expect(result.map((entry) => entry.id)).toEqual(['new', 'old'])
+  })
+})
+
+describe('concurrent writes', () => {
+  // No indexedDB in the node test env, so the store uses its localStorage
+  // fallback — the same read-modify-write shape as the IndexedDB path.
+  const backing = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => backing.get(key) ?? null,
+    setItem: (key: string, value: string) => { backing.set(key, value) },
+    removeItem: (key: string) => { backing.delete(key) },
+  }
+  const entry = (id: string, text: string, createdAt: number): ClipboardEntry => ({
+    id, text, createdAt, source: 'this device',
+  })
+
+  beforeEach(() => {
+    backing.clear()
+    const globals = globalThis as unknown as { window: unknown; localStorage: unknown }
+    globals.window = globalThis
+    globals.localStorage = storage
+  })
+
+  it('keeps both entries when two shares save at the same time', async () => {
+    const [fromA, fromB] = await Promise.all([
+      saveEntry(entry('a1', 'from A', 1000), 'ROOM1'),
+      saveEntry(entry('b2', 'from B', 2000), 'ROOM1'),
+    ])
+    expect(fromA.map((e) => e.id)).toEqual(['a1'])
+    expect(fromB.map((e) => e.id)).toEqual(['b2', 'a1'])
+    expect((await loadHistory('ROOM1')).map((e) => e.id)).toEqual(['b2', 'a1'])
+  })
+
+  it('runs save/clear/save in call order when fired together', async () => {
+    const pending = [
+      saveEntry(entry('s1', 'before clear', 1000), 'ROOM1'),
+      clearHistory('ROOM1'),
+      saveEntry(entry('s2', 'after clear', 2000), 'ROOM1'),
+    ]
+    await Promise.all(pending)
+    expect((await loadHistory('ROOM1')).map((e) => e.id)).toEqual(['s2'])
   })
 })
 

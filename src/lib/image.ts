@@ -1,6 +1,19 @@
 import { MAX_IMAGE_BYTES } from '../types'
 
 const MAX_DIMENSION = 1600
+// Bound the canvas a clipboard PNG conversion may allocate: a highly
+// compressed verbatim image can claim absurd dimensions.
+const MAX_COPY_PIXELS = 25_000_000
+
+// Types the receiving side accepts verbatim (mirrors isSafeImageDataUrl in
+// types.ts). Everything else — PNG (chunky), SVG, HEIC, AVIF, BMP… — must go
+// through the downscale/re-encode pipeline, or the peer silently drops it:
+// it only ever sees the re-encoded webp/jpeg output.
+const VERBATIM_IMAGE_TYPES = new Set(['image/webp', 'image/jpeg', 'image/gif'])
+
+export function needsImageDownscale(blob: { type: string; size: number }): boolean {
+  return blob.size > MAX_IMAGE_BYTES || !VERBATIM_IMAGE_TYPES.has(blob.type)
+}
 
 async function blobToBitmap(blob: Blob): Promise<ImageBitmap | HTMLImageElement> {
   if (typeof createImageBitmap === 'function') {
@@ -59,6 +72,35 @@ export async function downscaleToDataUrl(blob: Blob): Promise<string> {
   const fallback = await canvasToBlob(canvas, 'image/jpeg', 0.35)
   if (fallback && fallback.size <= MAX_IMAGE_BYTES * 1.1) return await originalToDataUrl(fallback)
   throw new Error(`This image is still too large after compressing. Try a smaller one, or take a new photo.`)
+}
+
+/**
+ * Re-encode a shared image as a PNG blob for the OS clipboard: Chromium's
+ * ClipboardItem only accepts image/png, and most shared images are webp or
+ * jpeg. Throws when the image cannot be decoded or is implausibly large, so
+ * callers can fall back to copying the caption text. Animated images copy
+ * their first frame.
+ */
+export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
+  const blob = await (await fetch(dataUrl)).blob()
+  if (blob.type === 'image/png') return blob
+  const source = await blobToBitmap(blob)
+  try {
+    const width = 'width' in source ? source.width : (source as HTMLImageElement).naturalWidth
+    const height = 'height' in source ? source.height : (source as HTMLImageElement).naturalHeight
+    if (!width || !height || width * height > MAX_COPY_PIXELS) throw new Error('Image is too large to copy as a picture.')
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Could not prepare that image to copy.')
+    ctx.drawImage(source as CanvasImageSource, 0, 0, width, height)
+    const png = await canvasToBlob(canvas, 'image/png', 1)
+    if (!png) throw new Error('Could not prepare that image to copy.')
+    return png
+  } finally {
+    if ('close' in source && typeof source.close === 'function') (source as ImageBitmap).close()
+  }
 }
 
 async function originalToDataUrl(blob: Blob): Promise<string> {

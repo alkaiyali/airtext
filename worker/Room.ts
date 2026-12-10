@@ -140,11 +140,11 @@ export class Room {
     // Object can be evicted while keeping the connection alive. Do NOT call
     // server.accept() or addEventListener here.
     this.state.acceptWebSocket(server)
-    // Count peers before adding this socket so the new client never sees an
-    // inflated count while a stale socket from the same device is still
-    // registered; the hello handler corrects the count and announces the join
-    // once the client identifies itself.
-    const peerCount = this.peers.size
+    // Count identified devices before adding this socket so the new client
+    // never sees an inflated count while a stale socket from the same device
+    // (or a socket that has not said hello yet) is still registered; the
+    // hello handler corrects the count once the client identifies itself.
+    const peerCount = this.identifiedPeerCount()
     this.peers.set(server, blankAttachment())
     await this.scheduleAlarm(HELLO_TIMEOUT_MS)
 
@@ -256,6 +256,10 @@ export class Room {
         this.sendError(socket, 'device_in_use', 'This room already has this device connected. Close the other tab and try again.')
         this.peers.delete(socket)
         try { socket.close(1011, 'device_in_use') } catch { /* already closed */ }
+        // A re-helloing identified socket was counted in the peer tally; tell
+        // the survivor the corrected count instead of going silent, since its
+        // close event will not announce (the socket is already deleted).
+        if (previousDevice) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
         return
       }
       for (const [other] of sameDevice) {
@@ -265,11 +269,11 @@ export class Room {
       attachment.device = message.device
       attachment.resume = message.resume
       this.persist(socket, attachment)
-      socket.send(encode({ type: 'hello', version: 1, peers: this.peers.size }))
+      socket.send(encode({ type: 'hello', version: 1, peers: this.identifiedPeerCount() }))
       // Re-hellos from the same socket (e.g. after a DO restart re-register)
       // must not flap the peer: only announce genuinely new joins.
       if (shouldAnnounceJoin(previousDevice, message.device)) {
-        this.broadcast({ type: 'peer-joined', peers: this.peers.size }, socket)
+        this.broadcast({ type: 'peer-joined', peers: this.identifiedPeerCount() }, socket)
       }
       return
     }
@@ -363,9 +367,13 @@ export class Room {
     // replacement logic (or dropped by broadcast) was already accounted for,
     // and announcing it again would make the other peer flip back to "waiting"
     // on every reconnect.
+    const attachment = this.peers.get(socket)
     const wasPresent = this.peers.delete(socket)
     if (!wasPresent) return
-    this.broadcast({ type: 'peer-left', peers: this.peers.size })
+    // Only identified devices were ever counted, so only their departure is
+    // news. Announcing a hello-less socket's close would re-send the current
+    // count as a "left" the survivors never needed.
+    if (attachment?.device) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
     await this.scheduleNextAlarm()
   }
 
@@ -379,6 +387,8 @@ export class Room {
     const now = Date.now()
     for (const [socket, attachment] of this.peers) {
       if (!attachment.device && now - attachment.connectedAt > HELLO_TIMEOUT_MS) {
+        // No peer-left announcement: a hello-less socket was never counted
+        // in identifiedPeerCount, so survivors' tallies stay correct.
         this.peers.delete(socket)
         try { socket.close(1011, 'hello_timeout') } catch { /* already closed */ }
       }
@@ -429,23 +439,42 @@ export class Room {
     attachment.violations = (attachment.violations ?? 0) + 1
     this.persist(socket, attachment)
     if (attachment.violations >= MAX_VIOLATIONS) {
+      const wasIdentified = attachment.device !== null
       this.peers.delete(socket)
       try { socket.close(1011, 'abuse') } catch { /* already closed */ }
+      // The socket is already out of the map, so its close event will not
+      // announce the departure; the survivor must hear the corrected count.
+      if (wasIdentified) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
     }
+  }
+
+  /** Distinct identified devices — the tally clients key their status on.
+   * Unidentified sockets (mid-upgrade, hello-less, being reaped) and stale
+   * duplicates of a device already present never inflate it. */
+  private identifiedPeerCount(): number {
+    const devices = new Set<DeviceKind>()
+    for (const attachment of this.peers.values()) {
+      if (attachment.device) devices.add(attachment.device)
+    }
+    return devices.size
   }
 
   private broadcast(message: Parameters<typeof encode>[0], except?: WebSocket): void {
     const data = encode(message)
-    this.peers.forEach((attachment, key) => {
+    let droppedIdentified = false
+    for (const [key, attachment] of [...this.peers]) {
       // Sockets that have not said hello get nothing relayed to them.
-      if (key === except || !attachment.device) return
+      if (key === except || !attachment.device) continue
       try {
         key.send(data)
       } catch {
-        // Dead socket: drop it so it can't poison future broadcasts.
+        // Dead socket: drop it so it can't poison future broadcasts — and
+        // say so, or the survivor keeps a phantom peer forever.
         this.peers.delete(key)
+        droppedIdentified = true
       }
-    })
+    }
+    if (droppedIdentified) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
   }
 
   private sendError(socket: WebSocket, code: string, message: string): void {

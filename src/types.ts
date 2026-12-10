@@ -173,8 +173,8 @@ export function getRoomIdFromCode(code: string): string | null {
   return normalized
 }
 
-// Unambiguous alphabet: drops 0/O and 1/I/L lookalikes. Length 32 gives each
-// character exactly 5 bits, so 8 characters carry 40 bits of entropy.
+// Unambiguous alphabet: drops 0/O and 1/I/L lookalikes. 31 symbols carry
+// log2(31) ≈ 4.95 bits each, so 8 characters carry just under 40 bits.
 const ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
 const ROOM_CODE_LENGTH = 8
 // Bytes at or above the largest multiple of 32 would bias the sampling.

@@ -1,0 +1,73 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { copyEntry } from './clipboard'
+import type { ClipboardEntry } from '../types'
+
+class FakeClipboardItem {
+  static supports(): boolean { return true }
+  constructor(readonly data: Record<string, Blob>) {}
+}
+
+interface StubClipboard {
+  written: FakeClipboardItem[]
+  texts: string[]
+}
+
+const globals = globalThis as unknown as Record<string, unknown>
+const originals = {
+  navigator: globals.navigator,
+  fetch: globals.fetch,
+  ClipboardItem: globals.ClipboardItem,
+}
+
+function setNavigator(value: unknown): void {
+  // Node's navigator global is getter-only; defineProperty replaces it.
+  Object.defineProperty(globalThis, 'navigator', { value, configurable: true })
+}
+
+function stubClipboard(behavior: { writeFails?: boolean } = {}): StubClipboard {
+  const stub: StubClipboard = { written: [], texts: [] }
+  globals.ClipboardItem = FakeClipboardItem
+  setNavigator({
+    clipboard: {
+      write: async (items: FakeClipboardItem[]) => {
+        if (behavior.writeFails) throw new Error('blocked')
+        stub.written.push(...items)
+      },
+      writeText: async (text: string) => { stub.texts.push(text) },
+    },
+  })
+  // PNG data URLs take the fetch-blob shortcut in dataUrlToPngBlob.
+  globals.fetch = async () => ({ blob: async () => new Blob(['png-bytes'], { type: 'image/png' }) })
+  return stub
+}
+
+afterEach(() => {
+  setNavigator(originals.navigator)
+  globals.fetch = originals.fetch
+  globals.ClipboardItem = originals.ClipboardItem
+})
+
+const imageEntry: ClipboardEntry = {
+  id: 'img-1',
+  text: '',
+  createdAt: 1,
+  source: 'other device',
+  kind: 'image',
+  image: 'data:image/png;base64,iVBORw0KGgo=',
+}
+
+describe('copyEntry', () => {
+  it('writes the image as an image/png ClipboardItem', async () => {
+    const stub = stubClipboard()
+    const result = await copyEntry(imageEntry)
+    expect(result.ok).toBe(true)
+    expect(Object.keys(stub.written[0].data)).toEqual(['image/png'])
+  })
+
+  it('falls back to the caption text when the clipboard write is blocked', async () => {
+    const stub = stubClipboard({ writeFails: true })
+    const result = await copyEntry({ ...imageEntry, text: 'a caption' })
+    expect(result.ok).toBe(true)
+    expect(stub.texts).toEqual(['a caption'])
+  })
+})

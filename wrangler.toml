@@ -10,11 +10,15 @@ custom_domain = true
 [assets]
 directory = "./dist"
 binding = "ASSETS"
-# Only the relay needs the Worker. Everything else is served by the asset
-# layer, which is free and unmetered; security headers for those responses
-# come from public/_headers. Unmatched paths (bot probes for /wp-login.php,
-# /.env, …) get the 404 page without invoking the Worker.
-run_worker_first = ["/room/*"]
+# The relay and the document routes need the Worker: the document must carry
+# a Content-Security-Policy pinned to the serving host (a static _headers
+# file can only hardcode one origin), so "/" and "/index.html" run through
+# the Worker, which adds it to the asset response. Everything else is served
+# by the asset layer, which is free and unmetered; the remaining security
+# headers for those responses come from public/_headers. Unmatched paths
+# (bot probes for /wp-login.php, /.env, …) get the 404 page without invoking
+# the Worker.
+run_worker_first = ["/room/*", "/", "/index.html"]
 not_found_handling = "404-page"
 
 [[durable_objects.bindings]]

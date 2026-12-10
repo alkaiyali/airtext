@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { blobToDataUrl } from '../lib/clipboard'
-import { downscaleToDataUrl } from '../lib/image'
+import { downscaleToDataUrl, needsImageDownscale } from '../lib/image'
 import { ArrowUpRightIcon } from './icons'
-import { MAX_IMAGE_BYTES, MAX_TEXT_LENGTH } from '../types'
+import { isSafeImageDataUrl, MAX_TEXT_LENGTH } from '../types'
 
 interface ClipboardComposerProps {
   onShare: (text: string, image?: string) => Promise<void>
@@ -60,15 +60,19 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     }
     setIsProcessingImage(true)
     try {
-      // Downscale camera photos so they fit the room budget; tiny icons fall
-      // back to a plain data URL without recompression overhead.
-      const dataUrl = blob.size > MAX_IMAGE_BYTES || blob.type === 'image/png'
-        ? await downscaleToDataUrl(blob).catch(() => blobToDataUrl(blob))
+      // Downscale camera photos so they fit the room budget, and re-encode
+      // every type the other device would reject verbatim (SVG, HEIC, AVIF…):
+      // sending those as-is delivers nothing while looking sent. When the
+      // pipeline cannot prepare the image, say so — never fall back to the
+      // original blob, which the peer drops or the seal rejects.
+      const dataUrl = needsImageDownscale(blob)
+        ? await downscaleToDataUrl(blob)
         : await blobToDataUrl(blob)
+      if (!isSafeImageDataUrl(dataUrl)) throw new Error('This image type cannot be shared here.')
       setImage(dataUrl)
       setMessage('')
     } catch {
-      setMessage(`This image is still too large after compressing. Try a smaller one.`)
+      setMessage('This image could not be prepared to share. Try a smaller photo or a different image.')
     } finally {
       setIsProcessingImage(false)
     }

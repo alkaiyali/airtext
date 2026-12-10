@@ -1,4 +1,5 @@
 import type { ClipboardEntry } from '../types'
+import { dataUrlToPngBlob } from './image'
 export type ClipboardResult =
   | { ok: true }
   | { ok: false; code: 'unavailable' | 'denied' | 'failed'; message: string }
@@ -19,9 +20,15 @@ export async function writeClipboard(text: string): Promise<ClipboardResult> {
 export async function copyEntry(entry: ClipboardEntry): Promise<ClipboardResult> {
   if (entry.image && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
     try {
-      const blob = await (await fetch(entry.image)).blob()
-      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-      return { ok: true }
+      // ClipboardItem only accepts image/png in Chromium (and Firefox), while
+      // shared images are usually webp/jpeg — re-encode or the write throws
+      // "type not supported" and image-only entries copy nothing at all.
+      const supportsPng = typeof ClipboardItem.supports !== 'function' || ClipboardItem.supports('image/png')
+      if (supportsPng) {
+        const png = await dataUrlToPngBlob(entry.image)
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
+        return { ok: true }
+      }
     } catch {
       // Unsupported image type or blocked permission — fall back to text.
     }

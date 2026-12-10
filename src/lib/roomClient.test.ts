@@ -448,6 +448,18 @@ describe('sendClipboardItem size guard', () => {
     client.close()
   })
 
+  it('rejects max-size multi-byte text plus a max-size image (sealed size, not char count, is the budget)', async () => {
+    const { client, sent } = await securedClient()
+    const before = sent.length
+    // 100k CJK characters are 300 KB of UTF-8, not 100 KB: with a 350 KB
+    // image the sealed form is ~1.02M chars, over the 900k frame budget,
+    // even though each part is within its advertised limit.
+    const image = `data:image/webp;base64,${'A'.repeat(466_668)}`
+    await expect(client.sendClipboardItem('id-cjk', 2, { text: '漢'.repeat(MAX_TEXT_LENGTH), image, kind: 'image' })).rejects.toThrow(/too large/)
+    expect(sent).toHaveLength(before)
+    client.close()
+  })
+
   it('rejects an item whose sealed form exceeds the transfer budget', async () => {
     const { client, sent } = await securedClient()
     const before = sent.length
@@ -480,6 +492,15 @@ describe('relay errors', () => {
     const fire = (type: string, event: unknown = {}) => listeners.get(type)?.forEach((fn) => fn(event))
     return { client, events, sockets, fire }
   }
+
+  it('treats a transient third socket in the tally as connected, not waiting', async () => {
+    const { events, fire } = scriptedClient()
+    fire('message', { data: JSON.stringify({ type: 'hello', version: 1, peers: 3 }) })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const statuses = events.filter((e) => e.type === 'status').map((e) => (e.type === 'status' ? e.status : ''))
+    expect(statuses[statuses.length - 1]).toBe('connected')
+    expect(statuses).not.toContain('waiting')
+  })
 
   it('reports a throttled item as a notice, not a connection issue', async () => {
     const { client, events, fire } = scriptedClient()

@@ -352,7 +352,10 @@ export class RoomClient {
         return
       }
       if (message.type === 'hello' || message.type === 'peer-joined') {
-        if (message.peers === 2) this.emit({ type: 'status', status: 'connected' })
+        // >= 2, not === 2: a transient third socket (stale duplicate during
+        // reconnect overlap, a socket that has not said hello yet) must not
+        // drop a live pair to "waiting" — nothing later would correct it.
+        if (message.peers >= 2) this.emit({ type: 'status', status: 'connected' })
         else {
           this.markUnsecure()
           this.emit({ type: 'status', status: 'waiting' })
@@ -363,7 +366,7 @@ export class RoomClient {
         // the new one's hello registers, so a "peer-left peers=2" arrives even
         // though both peers are still present. Only drop to "waiting" when a
         // peer actually left.
-        if (message.peers === 2) {
+        if (message.peers >= 2) {
           this.emit({ type: 'status', status: 'connected' })
         } else {
           this.markUnsecure()

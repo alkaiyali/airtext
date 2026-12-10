@@ -378,11 +378,14 @@ function App() {
     setNotice('')
     const activeRoom = roomCodeRef.current
     const entry = createEntry(text, 'this device', image)
+    // Send before persisting: sealing can still reject the item (too large
+    // once sealed, channel changed under us), and a saved-but-unsent entry
+    // is indistinguishable from a delivered one in history.
+    await activeClient.sendClipboardItem(entry.id, entry.createdAt, { text: entry.text, image: entry.image, kind: entry.kind })
     const next = await saveEntry(entry, activeRoom)
     if (roomCodeRef.current !== activeRoom || clientRef.current !== activeClient) return
     setHistory(next)
     setHistoryCleared(false)
-    await activeClient.sendClipboardItem(entry.id, entry.createdAt, { text: entry.text, image: entry.image, kind: entry.kind })
   }
 
   async function clearAllHistory(): Promise<void> {

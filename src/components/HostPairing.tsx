@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { RoomStatus } from '../types'
 import { roomInviteUrl } from '../types'
+import { writeClipboard } from '../lib/clipboard'
 import { ConnectionStatus } from './ConnectionStatus'
 import { CheckIcon, CopyIcon } from './icons'
 import { TrustSteps } from './TrustSteps'
@@ -48,12 +49,14 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
   }, [code])
 
   async function copyCode(): Promise<void> {
-    try {
-      await navigator.clipboard?.writeText(code)
+    // writeClipboard reports unavailable/denied instead of silently
+    // succeeding when the Clipboard API is missing.
+    const result = await writeClipboard(code)
+    if (result.ok) {
       setCopied(true)
       setCopyFailed(false)
       window.setTimeout(() => setCopied(false), 1800)
-    } catch {
+    } else {
       setCopyFailed(true)
     }
   }
