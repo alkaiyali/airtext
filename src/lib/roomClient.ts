@@ -63,6 +63,12 @@ export class RoomClient {
   // of the same session so re-opens re-derive identical keys without flapping.
   private keyPair: CryptoKeyPair | null = null
   private ownPublicKey = ''
+  // Resolves once keyPair/ownPublicKey are populated. Peer exchanges await
+  // this instead of being dropped when they beat our own key export.
+  private keyGeneration: Promise<void> | null = null
+  private keyGenerationSeq = 0
+  /** Socket this session already introduced itself on (one hello per socket). */
+  private introducedSocket: WebSocket | null = null
   private peerPublicKey: string | null = null
   private session: SessionKeys | null = null
   private prevSession: SessionKeys | null = null
@@ -103,12 +109,25 @@ export class RoomClient {
     this.seenClears.clear()
     this.seenClipboardIds.clear()
     this.resetCrypto()
-    void generateKeyPair().then((pair) => {
-      if (this.manuallyClosed) return
+    const generation = ++this.keyGenerationSeq
+    this.keyGeneration = (async () => {
+      let pair: CryptoKeyPair
+      try {
+        pair = await generateKeyPair()
+      } catch {
+        return
+      }
+      if (generation !== this.keyGenerationSeq || this.manuallyClosed) return
       this.keyPair = pair
-      // If the socket already opened before keygen finished, introduce now.
-      if (this.socket && !this.ownPublicKey) void this.sendIntroduction()
-    })
+      try {
+        this.ownPublicKey = await exportPublicKey(pair)
+      } catch {
+        return
+      }
+      if (generation !== this.keyGenerationSeq || this.manuallyClosed || !this.socket) return
+      // If the socket already opened before the key was ready, introduce now.
+      void this.sendIntroduction()
+    })()
     this.openSocket()
   }
 
@@ -202,16 +221,18 @@ export class RoomClient {
 
   /** hello first (the relay gates everything on it), then our exchange offer. */
   private async sendIntroduction(): Promise<void> {
-    if (!this.keyPair || !this.socket) return
-    if (!this.ownPublicKey) {
-      try {
-        this.ownPublicKey = await exportPublicKey(this.keyPair)
-      } catch {
-        return
-      }
-      if (!this.socket) return
+    if (!this.keyPair || !this.ownPublicKey) {
+      await this.keyGeneration
+      if (this.manuallyClosed || !this.keyPair || !this.ownPublicKey) return
     }
-    this.send({ type: 'hello', version: 1, device: this.device, resume: this.resumeToken })
+    const socket = this.socket
+    if (!socket) return
+    // One introduction per socket: the open handler, the key-ready callback,
+    // and a queued peer exchange can all ask at once, and a second hello
+    // inside the relay's hello window is a (noisy) violation. Claim the
+    // socket before the confirm await; release if it closes under us.
+    if (this.introducedSocket === socket) return
+    this.introducedSocket = socket
     // On re-opens the peer may already know us: attach a confirmation so both
     // sides converge without waiting another round trip.
     let confirm: string | undefined
@@ -222,6 +243,11 @@ export class RoomClient {
         confirm = undefined
       }
     }
+    if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) {
+      if (this.introducedSocket === socket) this.introducedSocket = null
+      return
+    }
+    this.send({ type: 'hello', version: 1, device: this.device, resume: this.resumeToken })
     this.send({
       type: 'key-exchange',
       id: crypto.randomUUID(),
@@ -232,7 +258,14 @@ export class RoomClient {
   }
 
   private async onKeyExchange(message: Extract<ServerMessage, { type: 'key-exchange' }>): Promise<void> {
-    if (!this.keyPair || !this.ownPublicKey) return
+    if (!this.keyPair || !this.ownPublicKey) {
+      // The peer's introduction can beat our own key export (both are async
+      // threadpool work). Dropping it risks a permanent handshake deadlock:
+      // if the peer likewise drops ours, neither side ever re-sends. Wait
+      // for our key, then process the exchange normally.
+      await this.keyGeneration
+      if (this.manuallyClosed || !this.keyPair || !this.ownPublicKey) return
+    }
     // A relay can reflect our own exchange back at us; self-ECDH would produce
     // a valid-looking (but useless) session. Only the opposite device may be
     // our peer, and its key must differ from ours.
@@ -336,6 +369,9 @@ export class RoomClient {
   private resetCrypto(): void {
     this.keyPair = null
     this.ownPublicKey = ''
+    this.keyGeneration = null
+    this.keyGenerationSeq += 1
+    this.introducedSocket = null
     this.peerPublicKey = null
     this.session = null
     this.prevSession = null

@@ -317,6 +317,46 @@ describe('secure channel', () => {
     client.close()
   })
 
+  it('processes a peer exchange that arrives before our own key is ready', async () => {
+    // Regression: the peer's introduction used to be dropped outright when
+    // it beat our key export. If both sides dropped each other's, the
+    // handshake deadlocked permanently (no re-send ever happens).
+    const sent: string[] = []
+    const events: RoomClientEvent[] = []
+    const holder: { socket: RelaySocket | null } = { socket: null }
+    const client = new RoomClient('AB12CD34', 'desktop', () => {
+      holder.socket = new RelaySocket((data) => { sent.push(data) })
+      return holder.socket as unknown as WebSocket
+    })
+    client.subscribe((event) => events.push(event))
+    const peer = await generateKeyPair()
+    const peerPub = await exportPublicKey(peer)
+    client.connect()
+    // Delivered immediately — before our generateKeyPair/export can finish.
+    holder.socket?.deliver({
+      type: 'key-exchange',
+      id: 'early-peer',
+      publicKey: peerPub,
+      createdAt: 1,
+      source: 'phone',
+    })
+    holder.socket?.open()
+    await waitFor(() => sent.some((data) => JSON.parse(data).type === 'key-exchange'), 'introduction')
+    const intro = JSON.parse(sent.find((data) => JSON.parse(data).type === 'key-exchange')!) as { publicKey: string }
+    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34')
+    holder.socket?.deliver({
+      type: 'key-exchange',
+      id: 'peer-confirm',
+      publicKey: peerPub,
+      confirm: await makeConfirm(session.confirmKey, peerPub, intro.publicKey),
+      createdAt: 2,
+      source: 'phone',
+    })
+    await waitFor(() => events.some((event) => event.type === 'secure'), 'secure channel')
+    expect(events.some((event) => event.type === 'secure')).toBe(true)
+    client.close()
+  })
+
   it('identifies with its resume token in hello', async () => {
     const sent: string[] = []
     const holder: { socket: RelaySocket | null } = { socket: null }
