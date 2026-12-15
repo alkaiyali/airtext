@@ -1,4 +1,4 @@
-import { encode, LIMIT_KEY_HEADER, MAX_SEALED_LENGTH, parseClientMessage, type DeviceKind } from './protocol'
+import { encode, LIMIT_KEY_HEADER, MAX_CONTROL_FRAME_LENGTH, MAX_SEALED_LENGTH, parseClientMessage, type DeviceKind } from './protocol'
 
 interface Env {
   ROOMS: DurableObjectNamespace
@@ -81,11 +81,12 @@ function blankAttachment(now = Date.now()): Attachment {
   }
 }
 
-/** Pure helper, unit-tested: same-origin or missing origin passes. */
+/** Pure helper, unit-tested: same-origin (scheme, host and port) or missing
+ * origin passes. */
 export function isOriginAllowed(origin: string | null, requestUrl: string): boolean {
   if (!origin) return true
   try {
-    return new URL(origin).host === new URL(requestUrl).host
+    return new URL(origin).origin === new URL(requestUrl).origin
   } catch {
     return false
   }
@@ -133,7 +134,11 @@ export class Room {
     }
     const retryAfter = await this.admit(request.headers.get(LIMIT_KEY_HEADER) ?? '')
     if (retryAfter > 0) return refuse(4429, 'room_limit', roomLimitMessage(retryAfter))
-
+    // admit() may await the Limiter (an outbound fetch opens the input gate),
+    // so parallel upgrades can interleave here: check the cap again.
+    if (this.peers.size >= MAX_SOCKETS) {
+      return refuse(1013, 'room_full', 'This room is busy. Close any other airtext tabs and try again.')
+    }
     const pair = new WebSocketPair()
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket]
     // Hibernation API: registers the socket with the runtime so the Durable
@@ -234,6 +239,10 @@ export class Room {
       this.noteViolation(socket, attachment, 'invalid_message', 'The room did not understand that message. Try sharing again.')
       return
     }
+    if (message.type !== 'clipboard-item' && raw.length > MAX_CONTROL_FRAME_LENGTH) {
+      this.noteViolation(socket, attachment, 'payload_too_large', 'That message is too large.')
+      return
+    }
     if (message.type === 'hello') {
       if (now - (attachment.lastHelloAt ?? 0) < HELLO_MIN_INTERVAL_MS) {
         this.noteViolation(socket, attachment, 'rate_limited', 'Too many messages. Slow down and try again.')
@@ -260,6 +269,7 @@ export class Room {
         // the survivor the corrected count instead of going silent, since its
         // close event will not announce (the socket is already deleted).
         if (previousDevice) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
+        void this.scheduleNextAlarm()
         return
       }
       for (const [other] of sameDevice) {
@@ -385,6 +395,7 @@ export class Room {
    * sockets and reaps idle rooms. */
   async alarm(): Promise<void> {
     const now = Date.now()
+    const hadPeers = this.peers.size > 0
     for (const [socket, attachment] of this.peers) {
       if (!attachment.device && now - attachment.connectedAt > HELLO_TIMEOUT_MS) {
         // No peer-left announcement: a hello-less socket was never counted
@@ -394,6 +405,14 @@ export class Room {
       }
     }
     if (this.peers.size === 0) {
+      // This alarm emptied the room by sweeping hello-less sockets: it has
+      // only just become empty, so give it the full idle window instead of
+      // reaping now (a stray connection would otherwise end a room that was
+      // idling toward its 30-minute TTL after only 10 seconds).
+      if (hadPeers) {
+        await this.scheduleAlarm(ROOM_TTL_MS)
+        return
+      }
       // The room is gone: a later upgrade with this code creates (and is
       // counted as) a new room.
       this.created = false
@@ -445,6 +464,9 @@ export class Room {
       // The socket is already out of the map, so its close event will not
       // announce the departure; the survivor must hear the corrected count.
       if (wasIdentified) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
+      // Its close event will not run the cleanup either: make sure an empty
+      // room still gets its reaping alarm.
+      void this.scheduleNextAlarm()
     }
   }
 
@@ -474,7 +496,10 @@ export class Room {
         droppedIdentified = true
       }
     }
-    if (droppedIdentified) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
+    if (droppedIdentified) {
+      this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
+      void this.scheduleNextAlarm()
+    }
   }
 
   private sendError(socket: WebSocket, code: string, message: string): void {

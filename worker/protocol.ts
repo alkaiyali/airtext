@@ -5,7 +5,7 @@ export type DeviceKind = 'desktop' | 'phone'
 export type ClientMessage =
   | { type: 'hello'; version: 1; device: DeviceKind; resume?: string }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; createdAt: number }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number }
   | { type: 'ack'; id: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'ping'; timestamp: number }
@@ -15,7 +15,7 @@ export type ServerMessage =
   | { type: 'peer-joined'; peers: number }
   | { type: 'peer-left'; peers: number }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number; source: DeviceKind }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; createdAt: number; source: DeviceKind }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number; source: DeviceKind }
   | { type: 'ack'; id: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'pong'; timestamp: number }
@@ -54,6 +54,9 @@ function isValidTimestamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0 && value <= MAX_TIMESTAMP
 }
 
+/** Validates a client message and returns a fresh object holding only the
+ * allowlisted fields: the relay spreads parsed messages into broadcasts, so
+ * returning the raw parse would forward any extra (unbounded) properties. */
 export function parseClientMessage(value: unknown): ClientMessage | null {
   if (!value || typeof value !== 'object') return null
   const message = value as Record<string, unknown>
@@ -64,7 +67,12 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
     (message.resume === undefined ||
       (typeof message.resume === 'string' && message.resume.length > 0 && message.resume.length <= MAX_RESUME_LENGTH))
   ) {
-    return message as ClientMessage
+    return {
+      type: 'hello',
+      version: 1,
+      device: message.device,
+      ...(typeof message.resume === 'string' ? { resume: message.resume } : {}),
+    }
   }
   if (
     message.type === 'clipboard-item' &&
@@ -74,7 +82,7 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
     message.sealed.length <= MAX_SEALED_LENGTH &&
     isValidTimestamp(message.createdAt)
   ) {
-    return message as ClientMessage
+    return { type: 'clipboard-item', id: message.id, sealed: message.sealed, createdAt: message.createdAt }
   }
   if (
     message.type === 'key-exchange' &&
@@ -88,19 +96,27 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
         message.confirm.length > 0 &&
         message.confirm.length <= MAX_CONFIRM_LENGTH &&
         BASE64URL_RE.test(message.confirm))) &&
+    (message.reply === undefined || message.reply === true) &&
     isValidTimestamp(message.createdAt)
   ) {
-    return message as ClientMessage
+    return {
+      type: 'key-exchange',
+      id: message.id,
+      publicKey: message.publicKey,
+      ...(typeof message.confirm === 'string' ? { confirm: message.confirm } : {}),
+      ...(message.reply === true ? { reply: true as const } : {}),
+      createdAt: message.createdAt,
+    }
   }
-  if (message.type === 'ping' && isValidTimestamp(message.timestamp)) return message as ClientMessage
-  if (message.type === 'ack' && isValidId(message.id)) return message as ClientMessage
+  if (message.type === 'ping' && isValidTimestamp(message.timestamp)) return { type: 'ping', timestamp: message.timestamp }
+  if (message.type === 'ack' && isValidId(message.id)) return { type: 'ack', id: message.id }
   if (
     message.type === 'clear-history' &&
     typeof message.sealed === 'string' &&
     message.sealed.length > 0 &&
     message.sealed.length <= MAX_SEALED_CONTROL_LENGTH
   ) {
-    return message as ClientMessage
+    return { type: 'clear-history', sealed: message.sealed }
   }
   return null
 }
@@ -110,6 +126,10 @@ export function encode(message: ServerMessage): string {
 }
 
 export { MAX_TEXT_LENGTH, MAX_SEALED_LENGTH }
+
+/** Raw frame cap for every message kind except clipboard items: controls and
+ * key exchanges are a few hundred bytes, so a large frame is pure CPU burn. */
+export const MAX_CONTROL_FRAME_LENGTH = 2_048
 
 /** Worker → Room: the caller's network key, for counting room creations. */
 export const LIMIT_KEY_HEADER = 'X-Airtext-Limit-Key'

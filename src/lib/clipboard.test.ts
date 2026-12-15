@@ -17,6 +17,7 @@ const originals = {
   navigator: globals.navigator,
   fetch: globals.fetch,
   ClipboardItem: globals.ClipboardItem,
+  createImageBitmap: globals.createImageBitmap,
 }
 
 function setNavigator(value: unknown): void {
@@ -36,8 +37,9 @@ function stubClipboard(behavior: { writeFails?: boolean } = {}): StubClipboard {
       writeText: async (text: string) => { stub.texts.push(text) },
     },
   })
-  // PNG data URLs take the fetch-blob shortcut in dataUrlToPngBlob.
-  globals.fetch = async () => ({ blob: async () => new Blob(['png-bytes'], { type: 'image/png' }) })
+  // The production CSP blocks fetch(data:), so the copy path must never use it.
+  globals.fetch = async () => { throw new Error('fetch must not be used for data URLs') }
+  globals.createImageBitmap = async () => ({ width: 1, height: 1, close: () => undefined })
   return stub
 }
 
@@ -45,6 +47,7 @@ afterEach(() => {
   setNavigator(originals.navigator)
   globals.fetch = originals.fetch
   globals.ClipboardItem = originals.ClipboardItem
+  globals.createImageBitmap = originals.createImageBitmap
 })
 
 const imageEntry: ClipboardEntry = {

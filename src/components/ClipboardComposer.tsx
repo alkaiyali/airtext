@@ -108,8 +108,9 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
         }
       }
       const pastedText = await navigator.clipboard.readText()
-      setText(pastedText)
-      setMessage('Pasted from this device.')
+      // Programmatic updates bypass the textarea's maxLength.
+      setText(pastedText.slice(0, MAX_TEXT_LENGTH))
+      setMessage(pastedText.length > MAX_TEXT_LENGTH ? 'Pasted the first 100,000 characters.' : 'Pasted from this device.')
     } catch {
       setMessage('The browser blocked clipboard access. Allow it in site settings, or use Ctrl/⌘+V.')
     }

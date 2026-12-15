@@ -96,6 +96,35 @@ describe('isOriginAllowed', () => {
     expect(isOriginAllowed('https://evil.example', 'https://airtext.example/room/AB12CD34')).toBe(false)
     expect(isOriginAllowed('not a url', 'https://airtext.example/room/AB12CD34')).toBe(false)
   })
+
+  it('rejects a same-host origin on a different scheme', () => {
+    expect(isOriginAllowed('http://airtext.example', 'https://airtext.example/room/AB12CD34')).toBe(false)
+  })
+})
+
+describe('relay sanitization', () => {
+  it('forwards only allowlisted fields of a key-exchange', async () => {
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phone = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone' })
+    await say(room, phone, { type: 'key-exchange', id: 'k', publicKey: 'abc', createdAt: 1, smuggled: 'x'.repeat(100) })
+    const relayed = desktop.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>).find((m) => m.type === 'key-exchange')
+    expect(relayed).toBeDefined()
+    expect(relayed).not.toHaveProperty('smuggled')
+  })
+
+  it('refuses oversized control frames', async () => {
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phone = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone' })
+    await say(room, phone, { type: 'key-exchange', id: 'k', publicKey: 'abc', createdAt: 1, pad: 'x'.repeat(5_000) })
+    expect(wire(desktop)).not.toContain('key-exchange')
+    expect(errors(phone).some((message) => message.code === 'payload_too_large')).toBe(true)
+  })
 })
 
 describe('shouldAnnounceJoin', () => {
@@ -192,6 +221,35 @@ describe('alarms', () => {
     await room.webSocketClose(desktop as unknown as WebSocket)
     expect(alarms).toHaveLength(1)
     expect(alarms[0] - Date.now()).toBeGreaterThan(29 * 60 * 1000)
+  })
+
+  it('does not reap a room 10s after a stray hello-less socket is swept', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const alarms: number[] = []
+    let wiped = false
+    const state = fakeState(alarms)
+    ;(state.storage as unknown as { deleteAll: () => Promise<void> }).deleteAll = async () => { wiped = true }
+    const room = new Room(state, {} as never)
+    const stray = fakeSocket()
+    await say(room, stray, { type: 'ping', timestamp: 1_000_000 })
+    vi.advanceTimersByTime(11_000)
+    await room.alarm()
+    expect(stray.closedWith).toBe('hello_timeout')
+    expect(wiped).toBe(false)
+    expect(alarms.at(-1)! - Date.now()).toBeGreaterThan(29 * 60 * 1000)
+    vi.useRealTimers()
+  })
+
+  it('schedules reaping when the last socket is shed for abuse', async () => {
+    const alarms: number[] = []
+    const room = new Room(fakeState(alarms), {} as never)
+    const phone = fakeSocket()
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone' })
+    for (let i = 0; i < 12; i += 1) await room.webSocketMessage(phone as unknown as WebSocket, '{oops')
+    expect(phone.closedWith).toBe('abuse')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(alarms.at(-1)! - Date.now()).toBeGreaterThan(29 * 60 * 1000)
   })
 })
 

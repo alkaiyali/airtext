@@ -86,28 +86,28 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
     if (!cameraWanted) return
     const video = videoRef.current
     if (!video) return
-    let handle: QrScanHandle | null = null
-    // The decode callback fires on every frame while the code is in view, and
-    // stop() is synchronous, so guard against joining the same room repeatedly.
-    handle = startQrScanning({
+    // The decode callback fires on every frame while the code is in view;
+    // returning true ends the scan, so the same room is joined once.
+    const handle: QrScanHandle = startQrScanning({
       video,
       onDecode: (text) => {
         const parsed = parseInvite(text)
         if (!parsed) {
           setCodeError('That code is not an airtext room.')
-          return
+          return false
         }
         setCodeError('')
-        if (parsed === lastJoinedRef.current) return
+        if (parsed === lastJoinedRef.current) return true
         lastJoinedRef.current = parsed
+        setPeerHint(false)
         onConnectRef.current(parsed)
         setCode(parsed)
-        handle?.stop()
+        return true
       },
       onError: (failure) => setCameraFailure(failure),
       onReady: () => setCameraReady(true),
     })
-    return () => handle?.stop()
+    return () => handle.stop()
   }, [cameraWanted, scanAttempt])
 
   function submitCode(event: React.FormEvent<HTMLFormElement>): void {
@@ -119,8 +119,12 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
       return
     }
     setCodeError('')
-    if (parsed === lastJoinedRef.current) return
+    // Re-submitting the same code is a no-op while that attempt is live, but
+    // must work again after it failed or dropped.
+    const failed = status === 'error' || status === 'disconnected'
+    if (parsed === lastJoinedRef.current && !failed) return
     lastJoinedRef.current = parsed
+    setPeerHint(false)
     onConnect(parsed)
   }
 
@@ -174,7 +178,7 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
                   autoComplete="one-time-code"
                   autoCapitalize="characters"
                   spellCheck={false}
-                  maxLength={9}
+                  maxLength={300}
                   placeholder="AB12 CD34"
                   aria-invalid={Boolean(codeError)}
                   aria-describedby={codeError ? 'room-code-error' : 'room-code-hint'}

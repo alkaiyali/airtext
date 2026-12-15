@@ -35,7 +35,8 @@ export function visibleEntries(entries: ClipboardEntry[], roomId: string): Clipb
 function fallbackRead(): ClipboardEntry[] {
   try {
     const value = localStorage.getItem(FALLBACK_KEY)
-    return value ? (JSON.parse(value) as ClipboardEntry[]) : []
+    const parsed: unknown = value ? JSON.parse(value) : []
+    return Array.isArray(parsed) ? (parsed as ClipboardEntry[]) : []
   } catch {
     return []
   }
@@ -47,24 +48,43 @@ function fallbackWrite(entries: ClipboardEntry[]): void {
   } catch { /* quota exceeded: keep in-memory state */ }
 }
 
+// One connection per tab, reused: opening a fresh IDBDatabase per operation
+// leaked a handle every time (none were ever closed).
+let databasePromise: Promise<IDBDatabase> | null = null
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  databasePromise ??= new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1)
     request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      const db = request.result
+      // Another tab upgrading the schema: step aside and reopen next time.
+      db.onversionchange = () => {
+        db.close()
+        databasePromise = null
+      }
+      db.onclose = () => { databasePromise = null }
+      resolve(db)
+    }
     request.onerror = () => reject(request.error)
+  }).catch((error: unknown) => {
+    databasePromise = null
+    throw error
   })
+  return databasePromise
 }
 
 async function readAll(): Promise<ClipboardEntry[]> {
   if (!('indexedDB' in window)) return fallbackRead()
   try {
     const db = await openDatabase()
-    const { promise, resolve, reject } = Promise.withResolvers<ClipboardEntry[]>()
-    const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll()
-    request.onsuccess = () => resolve(request.result as ClipboardEntry[])
-    request.onerror = () => reject(request.error)
-    return await promise
+    // new Promise, not Promise.withResolvers: that is ES2024 and missing on
+    // Safari < 17.4, where it silently forced the localStorage fallback.
+    return await new Promise<ClipboardEntry[]>((resolve, reject) => {
+      const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll()
+      request.onsuccess = () => resolve(request.result as ClipboardEntry[])
+      request.onerror = () => reject(request.error)
+    })
   } catch {
     return fallbackRead()
   }
@@ -84,21 +104,21 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
   try {
     const db = await openDatabase()
     const wanted = new Set(next.map((item) => item.id))
-    const { promise, resolve, reject } = Promise.withResolvers<void>()
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
-    const keys = store.getAllKeys()
-    keys.onsuccess = () => {
-      for (const key of keys.result) {
-        if (!wanted.has(String(key))) store.delete(key)
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(STORE_NAME, 'readwrite')
+      const store = transaction.objectStore(STORE_NAME)
+      const keys = store.getAllKeys()
+      keys.onsuccess = () => {
+        for (const key of keys.result) {
+          if (!wanted.has(String(key))) store.delete(key)
+        }
+        put.forEach((item) => store.put(item))
       }
-      put.forEach((item) => store.put(item))
-    }
-    keys.onerror = () => reject(keys.error)
-    transaction.oncomplete = () => resolve()
-    transaction.onerror = () => reject(transaction.error)
-    transaction.onabort = () => reject(transaction.error)
-    await promise
+      keys.onerror = () => reject(keys.error)
+      transaction.oncomplete = () => resolve()
+      transaction.onerror = () => reject(transaction.error)
+      transaction.onabort = () => reject(transaction.error)
+    })
   } catch {
     fallbackWrite(next)
   }

@@ -105,7 +105,9 @@ function documentTitle(showWorkspace: boolean, device: DeviceKind | null, status
 
 function App() {
   const preferred = useMemo(() => preferredDevice(), [])
-  const initialInvite = useMemo(() => inviteFromLocation(), [])
+  // State, not a memo: once consumed or after Leave, the invite must not
+  // auto-join the same room again when the user picks "Use this phone".
+  const [initialInvite, setInitialInvite] = useState(() => inviteFromLocation())
   const savedRoom = useMemo(() => loadSavedRoom(), [])
   const [device, setDevice] = useState<DeviceKind | null>(initialInvite ? 'phone' : savedRoom?.device ?? null)
   const [hostCode, setHostCode] = useState(() => (savedRoom?.device === 'desktop' ? savedRoom.code : ''))
@@ -346,6 +348,7 @@ function App() {
     matchCodeRef.current = ''
     confirmedMatchCodeRef.current = ''
     setPeerRoom('')
+    setInitialInvite('')
     if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
     arrivalTimerRef.current = undefined
     setLastArrival(null)

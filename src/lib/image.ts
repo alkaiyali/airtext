@@ -33,6 +33,24 @@ async function blobToBitmap(blob: Blob): Promise<ImageBitmap | HTMLImageElement>
   }
 }
 
+function sourceSize(source: ImageBitmap | HTMLImageElement): { width: number; height: number } {
+  // HTMLImageElement also has width/height (layout size, 0 when detached), so
+  // test for the intrinsic size first.
+  if ('naturalWidth' in source) return { width: source.naturalWidth, height: source.naturalHeight }
+  return { width: source.width, height: source.height }
+}
+
+/** Decode a base64 data URL in-process. fetch(dataUrl) is blocked by the
+ * production CSP (connect-src does not allow data:). */
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const match = /^data:([^;,]+);base64,(.*)$/s.exec(dataUrl)
+  if (!match) throw new Error('Unsupported image data.')
+  const binary = atob(match[2])
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return new Blob([bytes], { type: match[1] })
+}
+
 function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number): Promise<Blob | null> {
   return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), type, quality))
 }
@@ -47,8 +65,7 @@ export async function downscaleToDataUrl(blob: Blob): Promise<string> {
   // Normalize huge dimensions even under the byte budget: a 12MP PNG under
   // 350KB is rare, but a cheap resize saves IndexedDB quota and transfer time.
   const source = await blobToBitmap(blob)
-  const width = 'width' in source ? source.width : (source as HTMLImageElement).naturalWidth
-  const height = 'height' in source ? source.height : (source as HTMLImageElement).naturalHeight
+  const { width, height } = sourceSize(source)
   const scale = Math.min(1, MAX_DIMENSION / Math.max(width || 1, height || 1))
   const targetWidth = Math.max(1, Math.round(width * scale))
   const targetHeight = Math.max(1, Math.round(height * scale))
@@ -82,13 +99,12 @@ export async function downscaleToDataUrl(blob: Blob): Promise<string> {
  * their first frame.
  */
 export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
-  const blob = await (await fetch(dataUrl)).blob()
-  if (blob.type === 'image/png') return blob
+  const blob = dataUrlToBlob(dataUrl)
   const source = await blobToBitmap(blob)
   try {
-    const width = 'width' in source ? source.width : (source as HTMLImageElement).naturalWidth
-    const height = 'height' in source ? source.height : (source as HTMLImageElement).naturalHeight
+    const { width, height } = sourceSize(source)
     if (!width || !height || width * height > MAX_COPY_PIXELS) throw new Error('Image is too large to copy as a picture.')
+    if (blob.type === 'image/png') return blob
     const canvas = document.createElement('canvas')
     canvas.width = width
     canvas.height = height

@@ -217,6 +217,7 @@ describe('secure channel', () => {
     pair.b.connect()
     pair.open()
     await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    pair.confirm()
     const sendA = pair.sockets.a!.send.bind(pair.sockets.a!)
     pair.sockets.a!.send = (data: string) => {
       if (JSON.parse(data).type === 'clear-history') relayedClears.push(JSON.parse(data))
@@ -343,7 +344,7 @@ describe('secure channel', () => {
     holder.socket?.open()
     await waitFor(() => sent.some((data) => JSON.parse(data).type === 'key-exchange'), 'introduction')
     const intro = JSON.parse(sent.find((data) => JSON.parse(data).type === 'key-exchange')!) as { publicKey: string }
-    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34')
+    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34', 'phone')
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'peer-confirm',
@@ -394,6 +395,58 @@ describe('secure channel', () => {
     await waitFor(() => pair.eventsB.some((event) => event.type === 'decrypted'), 'delivery')
     pair.close()
   })
+
+  it('holds items from a peer this user has not confirmed, then releases them on confirm', async () => {
+    const pair = linkedPair('AB12CD34')
+    pair.a.connect()
+    pair.b.connect()
+    pair.open()
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    pair.a.confirmMatch()
+    await pair.a.sendClipboardItem('held-1', 5, { text: 'wait for B', kind: 'text' })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // B has not compared codes yet: nothing reaches its history or clipboard.
+    expect(pair.eventsB.some((event) => event.type === 'decrypted')).toBe(false)
+    expect(pair.eventsA.some((event) => event.type === 'delivered')).toBe(false)
+    pair.b.confirmMatch()
+    await waitFor(() => pair.eventsB.some((event) => event.type === 'decrypted'), 'release on confirm')
+    await waitFor(() => pair.eventsA.some((event) => event.type === 'delivered'), 'ack after release')
+    pair.close()
+  })
+
+  it('ignores clear-history from a peer this user has not confirmed', async () => {
+    const pair = linkedPair('AB12CD34')
+    pair.a.connect()
+    pair.b.connect()
+    pair.open()
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    // Unconfirmed on A's side too: A refuses to send at all.
+    expect(await pair.a.sendClearHistory()).toBe(false)
+    pair.a.confirmMatch()
+    expect(await pair.a.sendClearHistory()).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(pair.eventsB.some((event) => event.type === 'cleared')).toBe(false)
+    pair.close()
+  })
+
+  it('re-secures both sides when one peer reconnects with the same keys', async () => {
+    // Regression: the stationary peer verified the reconnecting side's
+    // confirmation but never answered, leaving that side stuck unsecure.
+    const pair = linkedPair('AB12CD34')
+    pair.a.connect()
+    pair.b.connect()
+    pair.open()
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    pair.confirm()
+    const securesB = () => pair.eventsB.filter((event) => event.type === 'secure').length
+    expect(securesB()).toBe(1)
+    pair.b.retry()
+    pair.sockets.b!.open()
+    await waitFor(() => securesB() === 2, 'phone re-secured')
+    await pair.b.sendClipboardItem('after-reconnect', 9, { text: 'still works', kind: 'text' })
+    await waitFor(() => pair.eventsA.some((event) => event.type === 'decrypted'), 'delivery after reconnect')
+    pair.close()
+  })
 })
 
 describe('sendClipboardItem size guard', () => {
@@ -414,7 +467,7 @@ describe('sendClipboardItem size guard', () => {
     const intro = JSON.parse(sent.find((data) => JSON.parse(data).type === 'key-exchange')!) as { publicKey: string }
     const peer = await generateKeyPair()
     const peerPub = await exportPublicKey(peer)
-    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34')
+    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34', 'phone')
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'peer-1',
@@ -440,7 +493,7 @@ describe('sendClipboardItem size guard', () => {
     const { client, sent, session } = await securedClient()
     await client.sendClipboardItem('id-3', 3, { text: 'peer readable', kind: 'text' })
     const sealed = (JSON.parse(sent[sent.length - 1]) as SentMessage).sealed
-    expect(await open(session.messageKey, sealed)).toContain('peer readable')
+    expect(await open(session.receiveKey, sealed, 'clipboard-item')).toContain('peer readable')
     client.close()
   })
 
@@ -469,7 +522,7 @@ describe('sendClipboardItem size guard', () => {
 
     const intruder = await generateKeyPair()
     const intruderPub = await exportPublicKey(intruder)
-    const intruderSession = await deriveSession(intruder, ownPublicKey, 'AB12CD34')
+    const intruderSession = await deriveSession(intruder, ownPublicKey, 'AB12CD34', 'phone')
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'intruder',

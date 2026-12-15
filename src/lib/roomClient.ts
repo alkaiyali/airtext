@@ -8,6 +8,7 @@ import {
   open,
   seal,
   verifyConfirm,
+  type SealedKind,
   type SessionKeys,
 } from './crypto'
 
@@ -40,6 +41,15 @@ const MAX_OUTBOX = 20
 const RESEND_SPACING_MS = 1_100
 // Cap replay memories so a malicious relay cannot grow them without bound.
 const MAX_SEEN_IDS = 200
+// Items sealed under the previous session (a rekey raced an in-flight item)
+// are accepted only briefly, and only if that session had been confirmed.
+const PREV_SESSION_GRACE_MS = 10_000
+// Items from a peer whose match code this user has not confirmed yet are held
+// (not shown, not stored, not acked) until confirmation; bounded.
+const MAX_PENDING_INCOMING = 20
+
+type IncomingItem = { id: string; createdAt: number; text: string; image?: string; kind?: 'text' | 'image' }
+type OpenedSealed = { plaintext: string; trusted: boolean; peerKey: string }
 
 function rememberSeen(seen: Set<string>, id: string): void {
   if (seen.size >= MAX_SEEN_IDS) {
@@ -71,7 +81,7 @@ export class RoomClient {
   private introducedSocket: WebSocket | null = null
   private peerPublicKey: string | null = null
   private session: SessionKeys | null = null
-  private prevSession: SessionKeys | null = null
+  private prevSession: { keys: SessionKeys; peerKey: string; expiresAt: number } | null = null
   private secure = false
   private exchangeSeq = 0
   /** The peer key this user explicitly vouched for after comparing codes. */
@@ -87,7 +97,8 @@ export class RoomClient {
   // Relayed clipboard ids already delivered: a replayed relay message is
   // acked again (to quench sender resends) but never emitted twice.
   private readonly seenClipboardIds = new Set<string>()
-
+  // Decrypted items from a not-yet-confirmed peer, keyed by sealed id.
+  private readonly pendingIncoming = new Map<string, { item: IncomingItem; peerKey: string }>()
   constructor(
     private readonly code: string,
     private readonly device: DeviceKind,
@@ -154,9 +165,16 @@ export class RoomClient {
     return this.secure
   }
 
-  /** Called after the user compares the match codes; unlocks sending. */
+  /** Called after the user compares the match codes; unlocks sending and
+   * releases items the confirmed peer sent while confirmation was pending. */
   confirmMatch(): void {
-    if (this.secure) this.confirmedPeerKey = this.peerPublicKey
+    if (!this.secure || !this.peerPublicKey) return
+    this.confirmedPeerKey = this.peerPublicKey
+    const held = [...this.pendingIncoming.values()]
+    this.pendingIncoming.clear()
+    for (const { item, peerKey } of held) {
+      if (peerKey === this.confirmedPeerKey && !this.seenClipboardIds.has(item.id)) this.deliverItem(item)
+    }
   }
 
   private openSocket(): void {
@@ -270,45 +288,49 @@ export class RoomClient {
     // a valid-looking (but useless) session. Only the opposite device may be
     // our peer, and its key must differ from ours.
     if (message.publicKey === this.ownPublicKey || message.source === this.device) return
-    const seen = ++this.exchangeSeq
     if (message.publicKey === this.peerPublicKey) {
-      // Re-announcement of the known key: verify a confirmation if offered.
-      if (message.confirm && !this.secure && this.session) {
+      const session = this.session
+      if (!session) return
+      // Same peer key: capture rather than bump exchangeSeq so an incoming
+      // confirmation cannot cancel our own in-flight reply for this session.
+      const seen = this.exchangeSeq
+      // Re-announcement of the known key (the peer reconnected with the same
+      // keypair): verify a confirmation if offered.
+      if (message.confirm && !this.secure) {
         try {
-          if (await verifyConfirm(this.session.confirmKey, this.ownPublicKey, message.publicKey, message.confirm)) {
+          if (await verifyConfirm(session.confirmKey, this.ownPublicKey, message.publicKey, message.confirm)) {
             if (seen === this.exchangeSeq) this.markSecure()
           }
         } catch { /* fail closed: stay unsecure */ }
       }
+      // The reconnecting side marked itself unsecure when its socket dropped
+      // and needs our confirmation to recover. Answer introductions (never
+      // replies, so the two sides cannot ping-pong).
+      if (!message.reply && seen === this.exchangeSeq && !this.manuallyClosed) {
+        await this.sendExchangeReply(session, message.publicKey, seen)
+      }
       return
     }
+    const seen = ++this.exchangeSeq
     let session: SessionKeys
     try {
-      session = await deriveSession(this.keyPair, message.publicKey, this.code)
+      session = await deriveSession(this.keyPair, message.publicKey, this.code, this.device)
     } catch {
       return // malformed or off-curve key — ignore
     }
     // Superseded by a newer exchange, a retry, or close while deriving.
     if (seen !== this.exchangeSeq || this.manuallyClosed) return
-    this.prevSession = this.session
+    // Keep the outgoing session briefly for in-flight items, but only if this
+    // user had confirmed it: an unverified session must never be a fallback.
+    const previousConfirmed = this.session !== null && this.peerPublicKey !== null && this.confirmedPeerKey === this.peerPublicKey
+    this.prevSession = previousConfirmed
+      ? { keys: this.session!, peerKey: this.peerPublicKey!, expiresAt: Date.now() + PREV_SESSION_GRACE_MS }
+      : null
     this.session = session
     this.peerPublicKey = message.publicKey
     this.markUnsecure()
     // Answer with our own key plus proof we derived the same secret.
-    let confirm: string | undefined
-    try {
-      confirm = await makeConfirm(session.confirmKey, this.ownPublicKey, message.publicKey)
-    } catch {
-      return
-    }
-    if (seen !== this.exchangeSeq || this.manuallyClosed) return
-    this.send({
-      type: 'key-exchange',
-      id: crypto.randomUUID(),
-      publicKey: this.ownPublicKey,
-      confirm,
-      createdAt: Date.now(),
-    })
+    if (!(await this.sendExchangeReply(session, message.publicKey, seen))) return
     if (message.confirm) {
       try {
         if (await verifyConfirm(session.confirmKey, this.ownPublicKey, message.publicKey, message.confirm)) {
@@ -316,6 +338,26 @@ export class RoomClient {
         }
       } catch { /* fail closed */ }
     }
+  }
+
+  /** Send our key plus proof of the shared secret, flagged as a reply. */
+  private async sendExchangeReply(session: SessionKeys, peerPublicKey: string, seen: number): Promise<boolean> {
+    let confirm: string
+    try {
+      confirm = await makeConfirm(session.confirmKey, this.ownPublicKey, peerPublicKey)
+    } catch {
+      return false
+    }
+    if (seen !== this.exchangeSeq || this.manuallyClosed) return false
+    this.send({
+      type: 'key-exchange',
+      id: crypto.randomUUID(),
+      publicKey: this.ownPublicKey,
+      confirm,
+      reply: true,
+      createdAt: Date.now(),
+    })
+    return true
   }
 
   private markSecure(): void {
@@ -377,6 +419,7 @@ export class RoomClient {
     this.prevSession = null
     this.secure = false
     this.confirmedPeerKey = null
+    this.pendingIncoming.clear()
     this.exchangeSeq += 1
   }
 
@@ -405,6 +448,8 @@ export class RoomClient {
         if (message.peers >= 2) {
           this.emit({ type: 'status', status: 'connected' })
         } else {
+          // The peer is gone: nothing more may arrive under its old session.
+          this.prevSession = null
           this.markUnsecure()
           this.emit({ type: 'status', status: 'waiting' })
         }
@@ -439,11 +484,12 @@ export class RoomClient {
         if (message.code === 'rate_limited' && this.secure && this.resendTimer === undefined) this.queueResend()
       }
       if (message.type === 'clear-history') {
-        // Only a peer holding the session key can clear our history: the relay
-        // or a third party with the room code cannot forge or replay this.
-        const plaintext = await this.openSealed(message.sealed)
-        if (plaintext === null) return
-        const control: unknown = JSON.parse(plaintext)
+        // Only a peer holding the session key — and whose match code this
+        // user confirmed — can clear our history: the relay, a third party
+        // with the room code, or an unverified peer cannot forge or replay it.
+        const opened = await this.openSealed(message.sealed, 'clear-history')
+        if (!opened || !opened.trusted) return
+        const control: unknown = JSON.parse(opened.plaintext)
         if (!control || typeof control !== 'object') return
         const { type, id } = control as { type?: unknown; id?: unknown }
         if (type !== 'clear-history' || !isValidId(id) || this.seenClears.has(id)) return
@@ -459,11 +505,11 @@ export class RoomClient {
           this.send({ type: 'ack', id: message.id })
           return
         }
-        const plaintext = await this.openSealed(message.sealed)
-        if (plaintext === null) return
+        const opened = await this.openSealed(message.sealed, 'clipboard-item')
+        if (opened === null) return
         let inner: Record<string, unknown>
         try {
-          const parsed: unknown = JSON.parse(plaintext)
+          const parsed: unknown = JSON.parse(opened.plaintext)
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
           inner = parsed as Record<string, unknown>
         } catch {
@@ -481,19 +527,17 @@ export class RoomClient {
         if (typeof inner.text !== 'string') return
         const image = typeof inner.image === 'string' ? inner.image : undefined
         const kind = inner.kind === 'image' ? 'image' : inner.kind === 'text' ? 'text' : undefined
-        rememberSeen(this.seenClipboardIds, id)
-        this.emit({
-          type: 'decrypted',
-          payload: {
-            text: inner.text,
-            ...(image ? { image } : {}),
-            ...(kind ? { kind } : {}),
-            id,
-            createdAt,
-          },
-        })
-        // Acknowledge the authenticated id so the sender can clear its outbox.
-        this.send({ type: 'ack', id })
+        const item: IncomingItem = { text: inner.text, ...(image ? { image } : {}), ...(kind ? { kind } : {}), id, createdAt }
+        if (!opened.trusted) {
+          // Decryptable, but this user has not confirmed the match code: hold
+          // it until they do, so an unverified peer cannot write history,
+          // toasts, or the clipboard.
+          this.pendingIncoming.delete(id)
+          this.pendingIncoming.set(id, { item, peerKey: opened.peerKey })
+          if (this.pendingIncoming.size > MAX_PENDING_INCOMING) this.pendingIncoming.delete(this.pendingIncoming.keys().next().value!)
+          return
+        }
+        this.deliverItem(item)
       }
       if (message.type === 'ack') {
         this.outbox.delete(message.id)
@@ -505,14 +549,30 @@ export class RoomClient {
     }
   }
 
-  /** Try the current session key, then the previous one (rotation race). */
-  private async openSealed(sealed: string): Promise<string | null> {
-    if (this.session) {
-      const plaintext = await open(this.session.messageKey, sealed)
-      if (plaintext !== null) return plaintext
+  private deliverItem(item: IncomingItem): void {
+    rememberSeen(this.seenClipboardIds, item.id)
+    this.emit({ type: 'decrypted', payload: item })
+    // Acknowledge the authenticated id so the sender can clear its outbox.
+    this.send({ type: 'ack', id: item.id })
+  }
+
+  /** Open with the peer's current send key, then (briefly) the previous
+   * confirmed session's. `trusted` means this user confirmed that peer. */
+  private async openSealed(sealed: string, kind: SealedKind): Promise<OpenedSealed | null> {
+    const session = this.session
+    const peerKey = this.peerPublicKey
+    if (session && peerKey) {
+      const plaintext = await open(session.receiveKey, sealed, kind)
+      if (plaintext !== null) {
+        // Re-check after the await: a rekey may have replaced the session.
+        const current = this.session === session && this.peerPublicKey === peerKey
+        return { plaintext, trusted: current && this.confirmedPeerKey === peerKey, peerKey }
+      }
     }
-    if (this.prevSession) {
-      return await open(this.prevSession.messageKey, sealed)
+    const prev = this.prevSession
+    if (prev && Date.now() < prev.expiresAt) {
+      const plaintext = await open(prev.keys.receiveKey, sealed, kind)
+      if (plaintext !== null) return { plaintext, trusted: true, peerKey: prev.peerKey }
     }
     return null
   }
@@ -534,6 +594,8 @@ export class RoomClient {
       throw new Error('Compare the match code on both screens and confirm it before sharing.')
     }
     await this.sealAndSend(id, createdAt, payload, session)
+    // Our own ids are never accepted back from the relay as incoming items.
+    rememberSeen(this.seenClipboardIds, id)
     // Held until the peer acks, so a drop mid-flight doesn't lose the item.
     // Save the key it was sealed for: a later, different peer must never
     // receive this content through the automatic resend path.
@@ -548,7 +610,7 @@ export class RoomClient {
     session: SessionKeys | null = this.session,
   ): Promise<void> {
     if (!session) throw new Error('Setting up the secure channel — try again in a moment.')
-    const sealedPayload = await seal(session.messageKey, JSON.stringify({ ...payload, id, createdAt }))
+    const sealedPayload = await seal(session.sendKey, JSON.stringify({ ...payload, id, createdAt }), 'clipboard-item')
     if (sealedPayload.length > MAX_SEALED_LENGTH) {
       throw new Error('This item is too large to share in one piece.')
     }
@@ -558,8 +620,12 @@ export class RoomClient {
   /** Ask the peer to clear its history. Sealed so only the paired device can
    * send it; returns false when there is no secure channel to send over. */
   async sendClearHistory(): Promise<boolean> {
-    if (!this.secure || !this.session || this.socket?.readyState !== WebSocket.OPEN) return false
-    const sealed = await seal(this.session.messageKey, JSON.stringify({ type: 'clear-history', id: crypto.randomUUID(), createdAt: Date.now() }))
+    const session = this.session
+    if (!this.secure || !session || !this.peerPublicKey || this.confirmedPeerKey !== this.peerPublicKey) return false
+    if (this.socket?.readyState !== WebSocket.OPEN) return false
+    const id = crypto.randomUUID()
+    rememberSeen(this.seenClears, id)
+    const sealed = await seal(session.sendKey, JSON.stringify({ type: 'clear-history', id, createdAt: Date.now() }), 'clear-history')
     this.send({ type: 'clear-history', sealed })
     return true
   }

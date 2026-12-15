@@ -12,8 +12,14 @@ const IV_BYTES = 12
 // ~2^48 ECDH operations rather than the ~2^24 a 48-bit code allowed.
 const VERIFY_BYTES = 12
 
+export type DeviceRole = 'desktop' | 'phone'
+
 export interface SessionKeys {
-  messageKey: CryptoKey
+  /** Encrypts what this device sends. Directional: the peer's send key is a
+   * different key, so a relay cannot reflect our own ciphertext back at us. */
+  sendKey: CryptoKey
+  /** Decrypts what the peer sends (the peer's sendKey). */
+  receiveKey: CryptoKey
   confirmKey: CryptoKey
   /** 12 hex chars grouped as "a3f9 22c1 9b04" — identical on both sides. */
   verifyCode: string
@@ -72,18 +78,23 @@ export async function deriveSession(
   ownPair: CryptoKeyPair,
   peerPublicKey: string,
   roomCode: string,
+  ownRole: DeviceRole,
 ): Promise<SessionKeys> {
+  const peerRole: DeviceRole = ownRole === 'desktop' ? 'phone' : 'desktop'
   const peerKey = await importPeerKey(peerPublicKey)
   const secret = await crypto.subtle.deriveBits({ name: 'ECDH', public: peerKey }, ownPair.privateKey, 256)
   const base = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey', 'deriveBits'])
   const salt = enc(`airtext-e2e-v1:${roomCode}`)
-  const messageKey = await crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: enc('airtext-msg-v1') },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  )
+  const messageKeyFor = (role: DeviceRole) =>
+    crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: enc(`airtext-msg-v2:${role}`) },
+      base,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+  const sendKey = await messageKeyFor(ownRole)
+  const receiveKey = await messageKeyFor(peerRole)
   const confirmKey = await crypto.subtle.deriveKey(
     { name: 'HKDF', hash: 'SHA-256', salt, info: enc('airtext-confirm-v1') },
     base,
@@ -97,7 +108,7 @@ export async function deriveSession(
   const hex = Array.from(verifyBits, (b) => b.toString(16).padStart(2, '0')).join('')
   // Grouped in fours so a long code is still easy to compare by eye.
   const verifyCode = (hex.match(/.{4}/g) ?? [hex]).join(' ')
-  return { messageKey, confirmKey, verifyCode }
+  return { sendKey, receiveKey, confirmKey, verifyCode }
 }
 
 /** Prove knowledge of the shared secret, bound to both ends of the transcript. */
@@ -146,20 +157,37 @@ function ivToBase64(iv: Uint8Array): string {
   return bytesToBase64(iv.slice().buffer as ArrayBuffer)
 }
 
-export async function seal(messageKey: CryptoKey, plaintext: string): Promise<string> {
+/** Message kinds bound into the AES-GCM additional data, so a ciphertext
+ * sealed as one kind can never be accepted as another. */
+export type SealedKind = 'clipboard-item' | 'clear-history'
+
+function aadFor(kind: SealedKind): Uint8Array<ArrayBuffer> {
+  return enc(`airtext-aad-v2:${kind}`)
+}
+
+export async function seal(messageKey: CryptoKey, plaintext: string, kind: SealedKind): Promise<string> {
   const iv = new Uint8Array(crypto.getRandomValues(new Uint8Array(IV_BYTES)))
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, messageKey, new TextEncoder().encode(plaintext))
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aadFor(kind) },
+    messageKey,
+    new TextEncoder().encode(plaintext),
+  )
   return `${ivToBase64(iv)}.${bytesToBase64(ciphertext)}`
 }
 
-export async function open(messageKey: CryptoKey, sealed: string): Promise<string | null> {
+export async function open(messageKey: CryptoKey, sealed: string, kind: SealedKind): Promise<string | null> {
   if (typeof sealed !== 'string' || !sealed.includes('.')) return null
   const dot = sealed.indexOf('.')
   if (dot <= 0 || dot >= sealed.length - 1) return null
   try {
     const iv = base64ToBytes(sealed.slice(0, dot))
+    if (iv.byteLength !== IV_BYTES) return null
     const ciphertext = base64ToBytes(sealed.slice(dot + 1))
-    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, messageKey, ciphertext.buffer)
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aadFor(kind) },
+      messageKey,
+      ciphertext.buffer,
+    )
     return new TextDecoder().decode(plaintext)
   } catch {
     return null

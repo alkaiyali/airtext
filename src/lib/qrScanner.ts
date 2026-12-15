@@ -14,8 +14,10 @@ export interface QrScanHandle {
 
 interface StartOptions {
   video: HTMLVideoElement
-  /** Called at most once, on the first successful decode. */
-  onDecode: (text: string) => void
+  /** Called for each decoded QR code. Return true to accept it (scanning
+   * stops); return false to keep scanning, e.g. for a code that is not an
+   * airtext invite. */
+  onDecode: (text: string) => boolean
   /** Called once when the camera cannot be started at all. */
   onError: (failure: QrScanFailure) => void
   /** Called once the camera preview is running, so the UI can stop saying "starting". */
@@ -138,9 +140,9 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
         const image = ctx.getImageData(0, 0, frame.width, frame.height)
         const found = decode(image.data, image.width, image.height, ticks++ % INVERT_EVERY_TICKS === 0)
         if (found?.data && !finished) {
-          finished = true
-          cleanup()
-          onDecode(found.data)
+          // Only an accepted code ends the scan: a stray QR (a poster, a
+          // product label) must not freeze the camera on a dead preview.
+          if (onDecode(found.data)) finish()
         }
       }, SCAN_INTERVAL_MS)
     })

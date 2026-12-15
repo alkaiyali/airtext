@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { needsImageDownscale } from './image'
+import { dataUrlToBlob, needsImageDownscale } from './image'
 import { MAX_IMAGE_BYTES } from '../types'
+
+describe('dataUrlToBlob', () => {
+  it('decodes base64 data URLs without fetch (blocked by the CSP)', async () => {
+    const blob = dataUrlToBlob('data:image/png;base64,aGVsbG8=')
+    expect(blob.type).toBe('image/png')
+    expect(await blob.text()).toBe('hello')
+  })
+
+  it('rejects non-base64 data URLs', () => {
+    expect(() => dataUrlToBlob('https://example.com/a.png')).toThrow()
+  })
+})
 
 describe('needsImageDownscale', () => {
   it('sends small webp/jpeg/gif verbatim', () => {

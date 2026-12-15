@@ -54,7 +54,7 @@ export function isValidTimestamp(value: unknown): value is number {
 export type ClientMessage =
   | { type: 'hello'; version: 1; device: DeviceKind; resume?: string }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; createdAt: number }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number }
   | { type: 'ack'; id: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'ping'; timestamp: number }
@@ -64,7 +64,7 @@ export type ServerMessage =
   | { type: 'peer-joined'; peers: number }
   | { type: 'peer-left'; peers: number }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number; source: DeviceKind }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; createdAt: number; source: DeviceKind }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number; source: DeviceKind }
   | { type: 'ack'; id: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'pong'; timestamp: number }
@@ -105,6 +105,7 @@ export function isServerMessage(value: unknown): value is ServerMessage {
           message.confirm.length > 0 &&
           message.confirm.length <= MAX_CONFIRM_LENGTH &&
           BASE64URL_RE.test(message.confirm))) &&
+      (message.reply === undefined || message.reply === true) &&
       isValidTimestamp(message.createdAt) &&
       (message.source === 'desktop' || message.source === 'phone')
     )
@@ -148,6 +149,7 @@ export function isClientMessage(value: unknown): value is ClientMessage {
           message.confirm.length > 0 &&
           message.confirm.length <= MAX_CONFIRM_LENGTH &&
           BASE64URL_RE.test(message.confirm))) &&
+      (message.reply === undefined || message.reply === true) &&
       isValidTimestamp(message.createdAt)
     )
   }
