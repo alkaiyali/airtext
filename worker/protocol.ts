@@ -5,8 +5,8 @@ export type DeviceKind = 'desktop' | 'phone'
 export type ClientMessage =
   | { type: 'hello'; version: 1; device: DeviceKind; resume?: string }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number }
-  | { type: 'ack'; id: string }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; nonce?: string; createdAt: number }
+  | { type: 'ack'; id: string; mac?: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'ping'; timestamp: number }
 
@@ -15,8 +15,8 @@ export type ServerMessage =
   | { type: 'peer-joined'; peers: number }
   | { type: 'peer-left'; peers: number }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number; source: DeviceKind }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number; source: DeviceKind }
-  | { type: 'ack'; id: string }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; nonce?: string; createdAt: number; source: DeviceKind }
+  | { type: 'ack'; id: string; mac?: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'pong'; timestamp: number }
   | { type: 'error'; code: string; message: string }
@@ -97,6 +97,8 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
         message.confirm.length <= MAX_CONFIRM_LENGTH &&
         BASE64URL_RE.test(message.confirm))) &&
     (message.reply === undefined || message.reply === true) &&
+    (message.nonce === undefined ||
+      (typeof message.nonce === 'string' && message.nonce.length > 0 && message.nonce.length <= 64 && BASE64URL_RE.test(message.nonce))) &&
     isValidTimestamp(message.createdAt)
   ) {
     return {
@@ -105,11 +107,19 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       publicKey: message.publicKey,
       ...(typeof message.confirm === 'string' ? { confirm: message.confirm } : {}),
       ...(message.reply === true ? { reply: true as const } : {}),
+      ...(typeof message.nonce === 'string' ? { nonce: message.nonce } : {}),
       createdAt: message.createdAt,
     }
   }
   if (message.type === 'ping' && isValidTimestamp(message.timestamp)) return { type: 'ping', timestamp: message.timestamp }
-  if (message.type === 'ack' && isValidId(message.id)) return { type: 'ack', id: message.id }
+  if (
+    message.type === 'ack' &&
+    isValidId(message.id) &&
+    (message.mac === undefined ||
+      (typeof message.mac === 'string' && message.mac.length > 0 && message.mac.length <= MAX_CONFIRM_LENGTH && BASE64URL_RE.test(message.mac)))
+  ) {
+    return { type: 'ack', id: message.id, ...(typeof message.mac === 'string' ? { mac: message.mac } : {}) }
+  }
   if (
     message.type === 'clear-history' &&
     typeof message.sealed === 'string' &&

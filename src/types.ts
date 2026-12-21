@@ -54,8 +54,8 @@ export function isValidTimestamp(value: unknown): value is number {
 export type ClientMessage =
   | { type: 'hello'; version: 1; device: DeviceKind; resume?: string }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number }
-  | { type: 'ack'; id: string }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; nonce?: string; createdAt: number }
+  | { type: 'ack'; id: string; mac?: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'ping'; timestamp: number }
 
@@ -64,8 +64,8 @@ export type ServerMessage =
   | { type: 'peer-joined'; peers: number }
   | { type: 'peer-left'; peers: number }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number; source: DeviceKind }
-  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; createdAt: number; source: DeviceKind }
-  | { type: 'ack'; id: string }
+  | { type: 'key-exchange'; id: string; publicKey: string; confirm?: string; reply?: true; nonce?: string; createdAt: number; source: DeviceKind }
+  | { type: 'ack'; id: string; mac?: string }
   | { type: 'clear-history'; sealed: string }
   | { type: 'pong'; timestamp: number }
   | { type: 'error'; code: string; message: string }
@@ -81,7 +81,13 @@ export function isServerMessage(value: unknown): value is ServerMessage {
   if (message.type === 'peer-joined' || message.type === 'peer-left') {
     return isPeerCount(message.peers)
   }
-  if (message.type === 'ack') return isValidId(message.id)
+  if (message.type === 'ack') {
+    return (
+      isValidId(message.id) &&
+      (message.mac === undefined ||
+        (typeof message.mac === 'string' && message.mac.length > 0 && message.mac.length <= MAX_CONFIRM_LENGTH && BASE64URL_RE.test(message.mac)))
+    )
+  }
   if (message.type === 'clear-history') {
     return isBoundedSealed(message.sealed, MAX_SEALED_CONTROL_LENGTH)
   }
@@ -106,6 +112,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
           message.confirm.length <= MAX_CONFIRM_LENGTH &&
           BASE64URL_RE.test(message.confirm))) &&
       (message.reply === undefined || message.reply === true) &&
+      (message.nonce === undefined ||
+        (typeof message.nonce === 'string' && message.nonce.length > 0 && message.nonce.length <= 64 && BASE64URL_RE.test(message.nonce))) &&
       isValidTimestamp(message.createdAt) &&
       (message.source === 'desktop' || message.source === 'phone')
     )
@@ -150,10 +158,18 @@ export function isClientMessage(value: unknown): value is ClientMessage {
           message.confirm.length <= MAX_CONFIRM_LENGTH &&
           BASE64URL_RE.test(message.confirm))) &&
       (message.reply === undefined || message.reply === true) &&
+      (message.nonce === undefined ||
+        (typeof message.nonce === 'string' && message.nonce.length > 0 && message.nonce.length <= 64 && BASE64URL_RE.test(message.nonce))) &&
       isValidTimestamp(message.createdAt)
     )
   }
-  if (message.type === 'ack') return isValidId(message.id)
+  if (message.type === 'ack') {
+    return (
+      isValidId(message.id) &&
+      (message.mac === undefined ||
+        (typeof message.mac === 'string' && message.mac.length > 0 && message.mac.length <= MAX_CONFIRM_LENGTH && BASE64URL_RE.test(message.mac)))
+    )
+  }
   if (message.type === 'clear-history') {
     return isBoundedSealed(message.sealed, MAX_SEALED_CONTROL_LENGTH)
   }
@@ -165,8 +181,12 @@ export function isClientMessage(value: unknown): value is ClientMessage {
 // else from the peer (remote URLs, SVG, other schemes) is dropped.
 const SAFE_IMAGE_DATA_URL = /^data:image\/(?:webp|jpeg|png|gif);base64,[A-Za-z0-9+/]+=*$/
 
+// 350 KB of binary is ~466,668 base64 chars plus the data: prefix. Receivers
+// enforce the advertised budget instead of trusting the sender's compressor.
+const MAX_IMAGE_DATA_URL_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 64
+
 export function isSafeImageDataUrl(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= MAX_SEALED_LENGTH && SAFE_IMAGE_DATA_URL.test(value)
+  return typeof value === 'string' && value.length <= MAX_IMAGE_DATA_URL_LENGTH && SAFE_IMAGE_DATA_URL.test(value)
 }
 
 export function getRoomIdFromCode(code: string): string | null {

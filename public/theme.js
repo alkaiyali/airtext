@@ -1,4 +1,3 @@
-/* eslint-disable no-undef */
 // Pre-paint theme: this runs as a blocking script in <head>, before the app
 // bundle and the first frame, so a saved dark room never flashes light. The
 // key and values stay in step with THEME_KEY in src/App.tsx (any value other

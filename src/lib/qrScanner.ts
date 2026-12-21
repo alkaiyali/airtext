@@ -73,11 +73,23 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
 
+  function onTrackEnded(): void {
+    fail({ kind: 'busy', message: 'The camera stopped unexpectedly.' })
+  }
+
+  function onVideoError(): void {
+    fail({ kind: 'busy', message: 'The camera preview failed.' })
+  }
+
   function cleanup(): void {
     if (timer !== undefined) window.clearInterval(timer)
     timer = undefined
-    stream?.getTracks().forEach((track) => track.stop())
+    stream?.getTracks().forEach((track) => {
+      track.removeEventListener('ended', onTrackEnded)
+      track.stop()
+    })
     stream = null
+    video.removeEventListener('error', onVideoError)
     if (video.srcObject) video.srcObject = null
   }
 
@@ -95,6 +107,13 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
     if (finished) return
     finished = true
     cleanup()
+  }
+
+  if (!ctx) {
+    // Without a 2D context decoding can never run; fail visibly instead of
+    // previewing forever in "looking for the code".
+    fail({ kind: 'decoder', message: 'The QR reader could not start on this device.' })
+    return { stop: () => { cancelled = true; finish() } }
   }
 
   // Load the decoder in the background while the camera warms up.
@@ -118,6 +137,10 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
         return
       }
       stream = mediaStream
+      // A camera that dies mid-scan (unplug, permission revoked, OS kills it
+      // in background) must surface, not freeze the preview.
+      mediaStream.getTracks().forEach((track) => track.addEventListener('ended', onTrackEnded))
+      video.addEventListener('error', onVideoError)
       video.srcObject = mediaStream
       video.setAttribute('playsinline', 'true')
       void video.play().then(() => {
@@ -128,21 +151,27 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
       timer = window.setInterval(() => {
         // A hidden tab still fires the interval; decoding a dark screen behind
         // other apps spends the camera's budget for nothing.
-        if (finished || !decode || document.hidden || video.readyState < video.HAVE_ENOUGH_DATA || !ctx || !video.videoWidth) return
-        const frame = decodeFrameSize(video.videoWidth, video.videoHeight)
-        // Assigning width/height resets the canvas backing store, so only
-        // touch them when the camera resolution actually changed.
-        if (canvas.width !== frame.width || canvas.height !== frame.height) {
-          canvas.width = frame.width
-          canvas.height = frame.height
-        }
-        ctx.drawImage(video, 0, 0, frame.width, frame.height)
-        const image = ctx.getImageData(0, 0, frame.width, frame.height)
-        const found = decode(image.data, image.width, image.height, ticks++ % INVERT_EVERY_TICKS === 0)
-        if (found?.data && !finished) {
-          // Only an accepted code ends the scan: a stray QR (a poster, a
-          // product label) must not freeze the camera on a dead preview.
-          if (onDecode(found.data)) finish()
+        if (finished || !decode || document.hidden || video.readyState < video.HAVE_ENOUGH_DATA || !video.videoWidth) return
+        try {
+          const frame = decodeFrameSize(video.videoWidth, video.videoHeight)
+          // Assigning width/height resets the canvas backing store, so only
+          // touch them when the camera resolution actually changed.
+          if (canvas.width !== frame.width || canvas.height !== frame.height) {
+            canvas.width = frame.width
+            canvas.height = frame.height
+          }
+          ctx.drawImage(video, 0, 0, frame.width, frame.height)
+          const image = ctx.getImageData(0, 0, frame.width, frame.height)
+          const found = decode(image.data, image.width, image.height, ticks++ % INVERT_EVERY_TICKS === 0)
+          if (found?.data && !finished) {
+            // Only an accepted code ends the scan: a stray QR (a poster, a
+            // product label) must not freeze the camera on a dead preview.
+            if (onDecode(found.data)) finish()
+          }
+        } catch {
+          // A throwing frame/decode/callback must not spin every tick with
+          // the camera held hostage and no error surfaced.
+          fail({ kind: 'decoder', message: 'The QR reader hit an error.' })
         }
       }, SCAN_INTERVAL_MS)
     })

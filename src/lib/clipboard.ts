@@ -25,8 +25,16 @@ export async function copyEntry(entry: ClipboardEntry): Promise<ClipboardResult>
       // "type not supported" and image-only entries copy nothing at all.
       const supportsPng = typeof ClipboardItem.supports !== 'function' || ClipboardItem.supports('image/png')
       if (supportsPng) {
-        const png = await dataUrlToPngBlob(entry.image)
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
+        // Hand the ClipboardItem a promise so the write starts inside the
+        // tap's transient activation instead of after a slow decode.
+        const pngPromise = dataUrlToPngBlob(entry.image)
+        let item: ClipboardItem
+        try {
+          item = new ClipboardItem({ 'image/png': pngPromise })
+        } catch {
+          item = new ClipboardItem({ 'image/png': await pngPromise })
+        }
+        await navigator.clipboard.write([item])
         return { ok: true }
       }
     } catch {

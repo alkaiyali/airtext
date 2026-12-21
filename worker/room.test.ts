@@ -210,17 +210,21 @@ describe('unidentified sockets', () => {
 })
 
 describe('alarms', () => {
-  it('stops waking once every socket is identified, and reaps empty rooms', async () => {
+  it('wakes identified rooms only at their stale deadline, and reaps empty rooms', async () => {
     const alarms: number[] = []
     const room = new Room(fakeState(alarms), {} as never)
     const desktop = fakeSocket()
     await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
     await room.alarm()
-    expect(alarms).toHaveLength(0)
+    // Identified sockets get one wake at the stale horizon (30s), not the
+    // 10s hello cadence — without it a dead-but-identified peer wedges forever.
+    expect(alarms).toHaveLength(1)
+    expect(alarms[0] - Date.now()).toBeGreaterThan(20_000)
+    expect(alarms[0] - Date.now()).toBeLessThanOrEqual(31_000)
 
     await room.webSocketClose(desktop as unknown as WebSocket)
-    expect(alarms).toHaveLength(1)
-    expect(alarms[0] - Date.now()).toBeGreaterThan(29 * 60 * 1000)
+    expect(alarms).toHaveLength(2)
+    expect(alarms.at(-1)! - Date.now()).toBeGreaterThan(29 * 60 * 1000)
   })
 
   it('does not reap a room 10s after a stray hello-less socket is swept', async () => {

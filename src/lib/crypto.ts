@@ -29,6 +29,14 @@ function enc(text: string): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode(text)
 }
 
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const length = Math.min(a.length, b.length)
+  for (let i = 0; i < length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i]
+  }
+  return a.length - b.length
+}
+
 function bytesToBase64Url(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
   let binary = ''
@@ -42,6 +50,11 @@ function base64UrlToBytes(text: string): Uint8Array<ArrayBuffer> {
   const binary = atob(base64)
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  // atob ignores the unused low bits of the final char, so several strings
+  // decode to the same key. Peers are identified by their key *string*, so
+  // only the canonical encoding may pass — a variant must not mint a second
+  // identity for the same point.
+  if (bytesToBase64Url(bytes) !== text) throw new Error('Invalid key encoding.')
   return bytes
 }
 
@@ -82,19 +95,38 @@ export async function deriveSession(
 ): Promise<SessionKeys> {
   const peerRole: DeviceRole = ownRole === 'desktop' ? 'phone' : 'desktop'
   const peerKey = await importPeerKey(peerPublicKey)
-  const secret = await crypto.subtle.deriveBits({ name: 'ECDH', public: peerKey }, ownPair.privateKey, 256)
+  const secret = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: 'ECDH', public: peerKey }, ownPair.privateKey, 256),
+  )
   const base = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey', 'deriveBits'])
-  const salt = enc(`airtext-e2e-v1:${roomCode}`)
-  const messageKeyFor = (role: DeviceRole) =>
+  // Bind the FULL public points (not just the ECDH x-coordinate deriveBits
+  // returns — x(Q) === x(−Q), so a negated peer point would otherwise derive
+  // identical keys and the same match code) plus the room into the salt.
+  // Both sides hash the same sorted concatenation, so derivation agrees
+  // regardless of role.
+  const ownRaw = new Uint8Array(await crypto.subtle.exportKey('raw', ownPair.publicKey))
+  const peerRaw = base64UrlToBytes(peerPublicKey)
+  const [first, second] = compareBytes(ownRaw, peerRaw) <= 0 ? [ownRaw, peerRaw] : [peerRaw, ownRaw]
+  const prefix = enc('airtext-e2e-v1:')
+  const roomBytes = enc(`:${roomCode}`)
+  const transcript = new Uint8Array(prefix.length + first.length + second.length + roomBytes.length)
+  transcript.set(prefix, 0)
+  transcript.set(first, prefix.length)
+  transcript.set(second, prefix.length + first.length)
+  transcript.set(roomBytes, prefix.length + first.length + second.length)
+  const salt = await crypto.subtle.digest('SHA-256', transcript)
+  const messageKeyFor = (role: DeviceRole, usages: KeyUsage[]) =>
     crypto.subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt, info: enc(`airtext-msg-v2:${role}`) },
       base,
       { name: 'AES-GCM', length: 256 },
       false,
-      ['encrypt', 'decrypt'],
+      usages,
     )
-  const sendKey = await messageKeyFor(ownRole)
-  const receiveKey = await messageKeyFor(peerRole)
+  // Directional usages enforced by the platform: a send key cannot decrypt
+  // and a receive key cannot encrypt, so a swapped caller fails closed.
+  const sendKey = await messageKeyFor(ownRole, ['encrypt'])
+  const receiveKey = await messageKeyFor(peerRole, ['decrypt'])
   const confirmKey = await crypto.subtle.deriveKey(
     { name: 'HKDF', hash: 'SHA-256', salt, info: enc('airtext-confirm-v1') },
     base,
@@ -105,19 +137,28 @@ export async function deriveSession(
   const verifyBits = new Uint8Array(
     await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: enc('airtext-verify-v1') }, base, VERIFY_BYTES * 8),
   )
+  // Raw secret material has done its work once the HKDF base key exists.
+  secret.fill(0)
   const hex = Array.from(verifyBits, (b) => b.toString(16).padStart(2, '0')).join('')
+  verifyBits.fill(0)
   // Grouped in fours so a long code is still easy to compare by eye.
   const verifyCode = (hex.match(/.{4}/g) ?? [hex]).join(' ')
   return { sendKey, receiveKey, confirmKey, verifyCode }
 }
 
-/** Prove knowledge of the shared secret, bound to both ends of the transcript. */
+/**
+ * Prove knowledge of the shared secret, bound to both ends of the transcript.
+ * `transcript` carries the per-socket handshake nonces when present: a fresh
+ * nonce per socket makes a replayed confirmation from a previous connection
+ * fail, instead of proving a peer that is no longer there.
+ */
 export async function makeConfirm(
   confirmKey: CryptoKey,
   ownPublicKey: string,
   peerPublicKey: string,
+  transcript = '',
 ): Promise<string> {
-  const mac = await crypto.subtle.sign('HMAC', confirmKey, enc(`airtext-confirm:${ownPublicKey}:${peerPublicKey}`))
+  const mac = await crypto.subtle.sign('HMAC', confirmKey, enc(confirmMessage(ownPublicKey, peerPublicKey, transcript)))
   return bytesToBase64Url(mac)
 }
 
@@ -127,12 +168,32 @@ export async function verifyConfirm(
   ownPublicKey: string,
   peerPublicKey: string,
   confirm: string,
+  transcript = '',
 ): Promise<boolean> {
   try {
     const mac = base64UrlToBytes(confirm)
     // The sender signed "sender:sender's peer"; from our side that is
     // "peer:us". Binding both keys means a reflected proof cannot validate.
-    return await crypto.subtle.verify('HMAC', confirmKey, mac, enc(`airtext-confirm:${peerPublicKey}:${ownPublicKey}`))
+    return await crypto.subtle.verify('HMAC', confirmKey, mac, enc(confirmMessage(peerPublicKey, ownPublicKey, transcript)))
+  } catch {
+    return false
+  }
+}
+
+function confirmMessage(senderPublicKey: string, peerPublicKey: string, transcript: string): string {
+  return `airtext-confirm:${senderPublicKey}:${peerPublicKey}${transcript ? `:${transcript}` : ''}`
+}
+
+/** Authenticate a delivery ack: only a holder of the session confirm key can
+ * produce one, so a relay that drops an item cannot forge its receipt. */
+export async function makeAckMac(confirmKey: CryptoKey, id: string): Promise<string> {
+  const mac = await crypto.subtle.sign('HMAC', confirmKey, enc(`airtext-ack:${id}`))
+  return bytesToBase64Url(mac)
+}
+
+export async function verifyAckMac(confirmKey: CryptoKey, id: string, mac: string): Promise<boolean> {
+  try {
+    return await crypto.subtle.verify('HMAC', confirmKey, mac.length ? base64UrlToBytes(mac) : new Uint8Array(0), enc(`airtext-ack:${id}`))
   } catch {
     return false
   }

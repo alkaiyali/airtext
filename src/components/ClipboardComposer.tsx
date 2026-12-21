@@ -2,7 +2,16 @@ import { useEffect, useRef, useState } from 'react'
 import { blobToDataUrl } from '../lib/clipboard'
 import { downscaleToDataUrl, needsImageDownscale } from '../lib/image'
 import { ArrowUpRightIcon } from './icons'
-import { isSafeImageDataUrl, MAX_TEXT_LENGTH } from '../types'
+import { isSafeImageDataUrl, MAX_SEALED_LENGTH, MAX_TEXT_LENGTH } from '../types'
+
+/** Slice without splitting a surrogate pair at the boundary. */
+function sliceForLimit(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  let cut = text.slice(0, limit)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return cut
+}
 
 interface ClipboardComposerProps {
   onShare: (text: string, image?: string) => Promise<void>
@@ -52,12 +61,20 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
   // buttons — focusable and in the tab order, unlike a hidden input.
   const cameraInputRef = useRef<HTMLInputElement>(null)
   const galleryInputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const submitRef = useRef<HTMLButtonElement>(null)
+  // Serializes attaches: paste button, window paste, textarea paste, file
+  // pick, and drop can all race; first finisher must not clear the flag (and
+  // win) while a later attach is still preparing.
+  const attachBusyRef = useRef(false)
 
   async function attachBlob(blob: Blob): Promise<void> {
+    if (attachBusyRef.current) return
     if (!blob.type.startsWith('image/')) {
       setMessage('That file is not an image. Choose a photo or screenshot instead.')
       return
     }
+    attachBusyRef.current = true
     setIsProcessingImage(true)
     try {
       // Downscale camera photos so they fit the room budget, and re-encode
@@ -74,9 +91,24 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     } catch {
       setMessage('This image could not be prepared to share. Try a smaller photo or a different image.')
     } finally {
+      attachBusyRef.current = false
       setIsProcessingImage(false)
     }
   }
+
+  // Dropping a file anywhere must never navigate the browser away from the
+  // room (the default drop loads the file and loses the draft + socket).
+  useEffect(() => {
+    function prevent(event: DragEvent): void {
+      event.preventDefault()
+    }
+    window.addEventListener('dragover', prevent)
+    window.addEventListener('drop', prevent)
+    return () => {
+      window.removeEventListener('dragover', prevent)
+      window.removeEventListener('drop', prevent)
+    }
+  }, [])
 
   // Catch Ctrl/⌘+V anywhere on the page, not just inside the textarea.
   useEffect(() => {
@@ -108,9 +140,23 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
         }
       }
       const pastedText = await navigator.clipboard.readText()
-      // Programmatic updates bypass the textarea's maxLength.
-      setText(pastedText.slice(0, MAX_TEXT_LENGTH))
-      setMessage(pastedText.length > MAX_TEXT_LENGTH ? 'Pasted the first 100,000 characters.' : 'Pasted from this device.')
+      // Programmatic updates bypass the textarea's maxLength. Insert at the
+      // cursor like a native paste instead of replacing the whole draft.
+      const element = textareaRef.current
+      const start = element?.selectionStart ?? text.length
+      const end = element?.selectionEnd ?? text.length
+      const room = Math.max(0, MAX_TEXT_LENGTH - (text.length - (end - start)))
+      const inserted = sliceForLimit(pastedText, room)
+      const next = text.slice(0, start) + inserted + text.slice(end)
+      setText(next)
+      const truncated = inserted.length < pastedText.length
+      setMessage(truncated ? 'Pasted text was truncated to the 100,000-character limit.' : 'Pasted from this device.')
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(start + inserted.length, start + inserted.length)
+      })
     } catch {
       setMessage('The browser blocked clipboard access. Allow it in site settings, or use Ctrl/⌘+V.')
     }
@@ -127,7 +173,12 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     const imageItem = Array.from(event.clipboardData.items).find((item) => item.type.startsWith('image/'))
     if (!imageItem) {
       const element = event.currentTarget
-      window.setTimeout(() => syncTextFromDom(element), 0)
+      const pastedLength = event.clipboardData.getData('text').length
+      window.setTimeout(() => {
+        syncTextFromDom(element)
+        // Native paste is silently truncated by maxLength; say so.
+        if (pastedLength > MAX_TEXT_LENGTH) setMessage('Pasted text was truncated to the 100,000-character limit.')
+      }, 0)
       return
     }
     event.preventDefault()
@@ -155,13 +206,31 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     if (isSending || !canShare) return
     const hasContent = text.trim().length > 0 || Boolean(image)
     if (!hasContent) return
+    // Combined-budget precheck: max text + max image each fit their own
+    // limits but can exceed the sealed frame together. Fail here with
+    // guidance instead of an opaque error after the fact.
+    const estimated = Math.ceil(new TextEncoder().encode(JSON.stringify({ text, image: image || undefined })).length * 4 / 3) + 128
+    if (estimated > MAX_SEALED_LENGTH) {
+      setMessage('That text and image together are too large to share in one piece. Send them separately, or trim the text.')
+      return
+    }
+    const submittedText = text
+    const submittedImage = image
+    const hadSubmitFocus = document.activeElement === submitRef.current
     setIsSending(true)
     setMessage('')
     try {
-      await onShare(text, image || undefined)
-      setText('')
-      clearImage()
+      await onShare(submittedText, submittedImage || undefined)
+      // Clear only what was sent: anything typed/attached while the share
+      // was in flight is the next draft and must survive.
+      setText((current) => (current === submittedText ? '' : current))
+      setImage((current) => (current === submittedImage ? '' : current))
       setMessage('Sent to your other device.')
+      if (hadSubmitFocus) {
+        // The focused Share button disables on empty text and would drop
+        // focus to <body>; continue in the textarea instead.
+        window.requestAnimationFrame(() => textareaRef.current?.focus())
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Could not share this item.')
     } finally {
@@ -169,23 +238,31 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     }
   }
 
-  const hint = notice || message || (canShare ? 'Text up to 100,000 characters, or an image (compressed to fit 350 KB).' : blockedMessage || 'Setting up the secure channel…')
+  function handleDrop(event: React.DragEvent<HTMLFormElement>): void {
+    event.preventDefault()
+    const file = event.dataTransfer.files?.[0]
+    if (file) void attachBlob(file)
+  }
+
+  // Local errors outrank a stale relay notice: after one throttle, the
+  // notice would otherwise mask every "that file is not an image" forever.
+  const hint = message || notice || (canShare ? 'Text up to 100,000 characters, or an image (compressed to fit 350 KB).' : blockedMessage || 'Setting up the secure channel…')
 
   return (
-    <form className="composer-wrap" onSubmit={submit}>
+    <form className="composer-wrap" onSubmit={submit} onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
       <div className="composer">
         <label className="sr-only" htmlFor="clipboard-text">Share to the other device</label>
-        <textarea id="clipboard-text" value={text} onChange={(event) => setText(event.target.value)} onInput={(event) => syncTextFromDom(event.currentTarget)} onBlur={(event) => syncTextFromDom(event.currentTarget)} onPaste={handlePaste} placeholder="Paste a link, note, or code…" rows={4} maxLength={MAX_TEXT_LENGTH} aria-describedby="composer-hint" />
+        <textarea ref={textareaRef} id="clipboard-text" value={text} onChange={(event) => setText(event.target.value)} onInput={(event) => syncTextFromDom(event.currentTarget)} onBlur={(event) => syncTextFromDom(event.currentTarget)} onPaste={handlePaste} placeholder="Paste a link, note, or code…" rows={4} maxLength={MAX_TEXT_LENGTH} aria-describedby="composer-hint" />
         {image ? <div className="image-preview"><img src={image} alt="Attached preview" /><button className="text-button" type="button" onClick={clearImage}>Remove image</button></div> : null}
         <div className="composer-bar">
           <div className="composer-tools">
-            <button className="icon-button" type="button" onClick={pasteFromClipboard} aria-label="Paste from clipboard" title="Paste from clipboard"><PasteIcon /></button>
+            <button className="icon-button" type="button" onClick={pasteFromClipboard} disabled={isSending || isProcessingImage} aria-label="Paste from clipboard" title="Paste from clipboard"><PasteIcon /></button>
             <button className="icon-button" type="button" title="Take a photo" aria-label={isProcessingImage ? 'Preparing image' : 'Camera: take a photo'} onClick={() => cameraInputRef.current?.click()} disabled={isProcessingImage}><CameraIcon /></button>
             <button className="icon-button" type="button" title="Choose an image" aria-label="Gallery: choose an image" onClick={() => galleryInputRef.current?.click()} disabled={isProcessingImage}><GalleryIcon /></button>
             <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" onChange={pickImage} hidden />
             <input ref={galleryInputRef} type="file" accept="image/*" onChange={pickImage} hidden />
           </div>
-          <button className="primary-button" type="submit" disabled={(!text.trim() && !image) || isSending || isProcessingImage || !canShare}>{isSending ? 'Sharing…' : isProcessingImage ? 'Preparing…' : 'Share'} <ArrowUpRightIcon /></button>
+          <button ref={submitRef} className="primary-button" type="submit" disabled={(!text.trim() && !image) || isSending || isProcessingImage || !canShare}>{isSending ? 'Sharing…' : isProcessingImage ? 'Preparing…' : 'Share'} <ArrowUpRightIcon /></button>
         </div>
       </div>
       <p className="composer-hint" id="composer-hint" role="status">{hint}</p>

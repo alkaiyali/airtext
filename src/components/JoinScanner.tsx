@@ -25,6 +25,17 @@ const PEER_HINT_MS = 20_000
 // the device has no camera or the page is not on HTTPS.
 const RETRYABLE_CAMERA_FAILURES: ReadonlySet<QrScanFailureKind> = new Set(['permission', 'busy', 'decoder', 'unknown'])
 
+/** Origin of a scanned http(s) URL when it is not this app's origin. */
+function foreignOrigin(text: string): string | null {
+  try {
+    const url = new URL(text)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    return url.origin !== window.location.origin ? url.origin : null
+  } catch {
+    return null
+  }
+}
+
 function cameraFailureCopy(failure: QrScanFailure): string {
   switch (failure.kind) {
     case 'permission':
@@ -53,7 +64,10 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
   const [cameraFailure, setCameraFailure] = useState<QrScanFailure | null>(null)
   const [showManual, setShowManual] = useState(Boolean(initialCode))
   const [peerHint, setPeerHint] = useState(false)
+  const [accepted, setAccepted] = useState(false)
+  const [pendingJoin, setPendingJoin] = useState<{ code: string; origin: string } | null>(null)
   const onConnectRef = useRef(onConnect)
+  const statusRef = useRef(status)
   const autoJoinedRef = useRef(false)
   // The last code this screen tried to join. Re-decodes of the same QR and
   // re-submits must not rebuild the socket, but correcting a typo must.
@@ -62,6 +76,10 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
   useEffect(() => {
     onConnectRef.current = onConnect
   }, [onConnect])
+
+  useEffect(() => {
+    statusRef.current = status
+  }, [status])
 
   // A room with only this phone in it is indistinguishable from a wrong code
   // until someone joins; after a patient wait, say so without disconnecting.
@@ -80,6 +98,11 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
     autoJoinedRef.current = true
     lastJoinedRef.current = initialCode
     onConnectRef.current(initialCode)
+    // StrictMode remount simulation closes the first client while this ref
+    // survives; releasing it on cleanup lets the remount actually re-join.
+    return () => {
+      autoJoinedRef.current = false
+    }
   }, [initialCode])
 
   useEffect(() => {
@@ -97,9 +120,19 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
           return false
         }
         setCodeError('')
-        if (parsed === lastJoinedRef.current) return true
+        const failed = statusRef.current === 'error' || statusRef.current === 'disconnected'
+        if (parsed === lastJoinedRef.current && !failed) return true
+        // A scanned link from another origin (any sticker QR) must not join
+        // silently: show where it wants to take this phone first.
+        const foreign = foreignOrigin(text)
+        if (foreign) {
+          setPendingJoin({ code: parsed, origin: foreign })
+          return true
+        }
         lastJoinedRef.current = parsed
         setPeerHint(false)
+        setAccepted(true)
+        setCameraReady(false)
         onConnectRef.current(parsed)
         setCode(parsed)
         return true
@@ -130,6 +163,7 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
 
   function openManual(): void {
     setShowManual(true)
+    setCodeError('')
     setCameraWanted(false)
     setCameraReady(false)
     window.requestAnimationFrame(() => inputRef.current?.focus())
@@ -140,8 +174,21 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
     setCodeError('')
     setCameraFailure(null)
     setCameraReady(false)
+    setAccepted(false)
+    setPendingJoin(null)
     setCameraWanted(true)
     setScanAttempt((attempt) => attempt + 1)
+  }
+
+  function confirmPendingJoin(): void {
+    if (!pendingJoin) return
+    lastJoinedRef.current = pendingJoin.code
+    setPeerHint(false)
+    setAccepted(true)
+    setCameraReady(false)
+    setCode(pendingJoin.code)
+    setPendingJoin(null)
+    onConnect(pendingJoin.code)
   }
 
   const manualMode = showManual || cameraFailure !== null
@@ -202,8 +249,23 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
               <div className="scanner-corner scanner-corner--bl" aria-hidden="true" />
               <div className="scanner-corner scanner-corner--br" aria-hidden="true" />
             </div>
-            <div className="scanner-message"><span className="pulse-dot" aria-hidden="true" /> {cameraReady ? 'Looking for the code on your computer' : 'Starting the camera…'}</div>
-            <button className="text-button center-button" type="button" onClick={openManual}>Enter a code instead</button>
+            {pendingJoin ? (
+              <div className="manual-card" role="alert">
+                <p>
+                  This code comes from <strong>{pendingJoin.origin}</strong>, not this site. Join room{' '}
+                  <code>{pendingJoin.code.slice(0, 4)} {pendingJoin.code.slice(4)}</code> from there?
+                </p>
+                <div className="heading-actions" style={{ marginTop: 12 }}>
+                  <button className="primary-button" type="button" onClick={confirmPendingJoin}>Join that room</button>
+                  <button className="secondary-button" type="button" onClick={() => setPendingJoin(null)}>Not this code</button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="scanner-message"><span className="pulse-dot" aria-hidden="true" /> {accepted ? 'Code accepted — connecting…' : cameraReady ? 'Looking for the code on your computer' : 'Starting the camera…'}</div>
+                <button className="text-button center-button" type="button" onClick={openManual}>Enter a code instead</button>
+              </>
+            )}
           </>
         )}
         {panelError ? <p className="error-message" id="room-code-error" role="alert">{panelError}</p> : null}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { RoomStatus } from '../types'
 import { roomInviteUrl } from '../types'
 import { writeClipboard } from '../lib/clipboard'
@@ -31,9 +31,20 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
   const [qrError, setQrError] = useState('')
   const [copied, setCopied] = useState(false)
   const [copyFailed, setCopyFailed] = useState(false)
+  const [qrAttempt, setQrAttempt] = useState(0)
+  const copiedTimerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
+    // Never present the previous room's QR (or a latched error) as current
+    // while the new code generates.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setQrData('')
+    setQrError('')
     // Lazy-load the QR encoder so the phone bundle never downloads it.
     import('qrcode').then(({ default: QRCode }) => {
       if (cancelled) return
@@ -41,12 +52,15 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
       // the spec-minimum quiet zone make symbols unreliable for scanners.
       return QRCode.toDataURL(roomInviteUrl(code), { scale: 8, margin: 4, color: { dark: '#161716', light: '#ffffff' } })
     }).then((data) => {
-      if (!cancelled && data) setQrData(data)
+      if (!cancelled && data) {
+        setQrData(data)
+        setQrError('')
+      }
     }).catch(() => {
       if (!cancelled) setQrError('Could not draw the QR code. Type the 8-character code below instead.')
     })
     return () => { cancelled = true }
-  }, [code])
+  }, [code, qrAttempt])
 
   async function copyCode(): Promise<void> {
     // writeClipboard reports unavailable/denied instead of silently
@@ -55,7 +69,8 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
     if (result.ok) {
       setCopied(true)
       setCopyFailed(false)
-      window.setTimeout(() => setCopied(false), 1800)
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1800)
     } else {
       setCopyFailed(true)
     }
@@ -72,7 +87,7 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
       <p className="lede">Point your phone&rsquo;s camera at the code. It opens airtext straight into this room.</p>
       <div className="qr-card">
         <div className="qr-frame">
-          {qrData ? <img src={qrData} alt="QR code that opens this room on your phone" /> : qrError ? <div className="qr-loading" role="alert">{qrError}</div> : <div className="qr-loading">Preparing room…</div>}
+          {qrData ? <img src={qrData} alt="QR code that opens this room on your phone" /> : qrError ? <div className="qr-loading" role="alert">{qrError} <button className="text-button" type="button" onClick={() => setQrAttempt((attempt) => attempt + 1)}>Try drawing it again</button></div> : <div className="qr-loading">Preparing room…</div>}
         </div>
         <div className="code-block">
           <span className="label">or type this code</span>
@@ -85,7 +100,7 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
         {waitCopy(status, errorMessage)}
       </p>
       <TrustSteps compact />
-      <p className="micro-copy">The room closes after 30 minutes without activity.</p>
+      <p className="micro-copy">The room closes 30 minutes after both devices leave.</p>
     </section>
   )
 }

@@ -1,10 +1,21 @@
-/* eslint-disable no-undef */
-const CACHE_NAME = 'airtext-v6'
-const CORE_ASSETS = ['/', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/fonts/instrument-sans-latin-wght.woff2']
+const CACHE_NAME = 'airtext-v7'
+const CORE_ASSETS = ['/', '/theme.js', '/manifest.webmanifest', '/icons/icon-180.png', '/icons/icon-192.png', '/icons/icon-512.png', '/fonts/instrument-sans-latin-wght.woff2']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).then(() => self.skipWaiting()),
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cache.addAll(CORE_ASSETS)
+      // The hashed JS/CSS (and lazy pairing chunks) cannot be listed here —
+      // their names change every build. Discover them from the served
+      // index.html so a first visit genuinely precaches the offline shell
+      // instead of relying on incidental HTTP-cache retention.
+      try {
+        const html = await (await fetch('/')).text()
+        const assets = new Set()
+        for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) assets.add(match[1])
+        await Promise.allSettled([...assets].map((asset) => cache.add(asset)))
+      } catch { /* offline install: core assets only */ }
+    }).then(() => self.skipWaiting()),
   )
 })
 
@@ -22,7 +33,9 @@ self.addEventListener('fetch', (event) => {
 
   // Never cache the WebSocket room route or invite URLs: the ?join= param is
   // a bearer credential and must not persist in a cache keyed without it.
-  if (url.pathname.startsWith('/room/') || url.searchParams.has('join')) return
+  // Invite NAVIGATIONS still fall back to the cached shell when the network
+  // is unreachable (the app explains that sharing needs a connection).
+  if (url.pathname.startsWith('/room/')) return
 
   // Always go to the network first for the app shell and assets; only fall
   // back to cache when offline. This guarantees fresh code after deploys.
@@ -30,9 +43,9 @@ self.addEventListener('fetch', (event) => {
     fetch(request).then((response) => {
       if (response.ok && !url.search) {
         const copy = response.clone()
-        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined)
       }
       return response
-    }).catch(() => caches.match(request)),
+    }).catch(() => (request.mode === 'navigate' ? caches.match('/') : caches.match(request))),
   )
 })

@@ -1,19 +1,45 @@
 import type { ClipboardEntry } from '../types'
+import { newId } from './ids'
 
 const DB_NAME = 'airtext'
 const STORE_NAME = 'history'
 const MAX_ENTRIES_PER_ROOM = 100
 const MAX_ENTRIES_TOTAL = 200
 const FALLBACK_KEY = 'airtext-history'
+// The localStorage fallback is bounded by bytes, not just count: 200 max-size
+// images are ~93 MB of base64, far past any localStorage quota.
+const FALLBACK_META_KEY = 'airtext-history-meta'
+const FALLBACK_MAX_CHARS = 4_000_000
+// A far-future createdAt (buggy/mis-set peer clock) must not pin an entry to
+// the top of history forever.
+const FUTURE_SKEW_MS = 5 * 60_000
+
+/** Drop anything that is not a plausible entry object. Corrupt records
+ * (null elements, legacy shapes) must never throw through the store. */
+function sane(entries: unknown): ClipboardEntry[] {
+  if (!Array.isArray(entries)) return []
+  return entries.filter(
+    (entry): entry is ClipboardEntry =>
+      typeof entry === 'object' && entry !== null && typeof (entry as ClipboardEntry).id === 'string',
+  )
+}
 
 function normalize(entries: ClipboardEntry[]): ClipboardEntry[] {
   const seen = new Set<string>()
-  return entries
+  const now = Date.now()
+  return sane(entries)
     .filter((entry) => (
-      entry.kind === 'image'
+      typeof entry.id === 'string' && entry.id.length > 0 &&
+      typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) &&
+      (entry.kind === 'image'
         ? typeof entry.image === 'string' && entry.image.length > 0
-        : typeof entry.text === 'string' && entry.text.trim().length > 0
+        : typeof entry.text === 'string' && entry.text.trim().length > 0)
     ))
+    .map((entry) => ({
+      ...entry,
+      text: typeof entry.text === 'string' ? entry.text : '',
+      createdAt: Math.min(entry.createdAt, now + FUTURE_SKEW_MS),
+    }))
     .sort((a, b) => b.createdAt - a.createdAt)
     .filter((entry) => {
       // Dedupe by stable id: the same text shared twice is two entries with
@@ -29,23 +55,69 @@ function normalize(entries: ClipboardEntry[]): ClipboardEntry[] {
 // rooms stay stored but hidden until that room is rejoined.
 export function visibleEntries(entries: ClipboardEntry[], roomId: string): ClipboardEntry[] {
   if (!roomId) return []
-  return normalize(entries.filter((entry) => entry.roomId === roomId))
+  return normalize(sane(entries).filter((entry) => entry.roomId === roomId))
 }
 
 function fallbackRead(): ClipboardEntry[] {
   try {
     const value = localStorage.getItem(FALLBACK_KEY)
-    const parsed: unknown = value ? JSON.parse(value) : []
-    return Array.isArray(parsed) ? (parsed as ClipboardEntry[]) : []
+    return sane(value ? JSON.parse(value) : [])
   } catch {
     return []
   }
 }
 
+function removeFallback(): void {
+  try { localStorage.removeItem(FALLBACK_KEY) } catch { /* storage blocked */ }
+}
+
 function fallbackWrite(entries: ClipboardEntry[]): void {
   try {
-    localStorage.setItem(FALLBACK_KEY, JSON.stringify(entries.slice(0, MAX_ENTRIES_TOTAL)))
+    // Newest-first (callers sort before slicing): keep whole entries until
+    // the serialized form would exceed the byte budget.
+    const kept: ClipboardEntry[] = []
+    let chars = 2
+    for (const entry of entries.slice(0, MAX_ENTRIES_TOTAL)) {
+      const size = JSON.stringify(entry).length + 1
+      if (kept.length > 0 && chars + size > FALLBACK_MAX_CHARS) break
+      kept.push(entry)
+      chars += size
+    }
+    localStorage.setItem(FALLBACK_KEY, JSON.stringify(kept))
   } catch { /* quota exceeded: keep in-memory state */ }
+}
+
+// Two stores, one authority: whichever was written last wins. A failed
+// IndexedDB write falls back to localStorage and marks it newer, so a later
+// successful IDB read of the stale copy can never resurrect deleted entries
+// or lose fresh ones (and vice versa). Timestamps strictly increase.
+interface StoreMeta { fallback: number; idb: number }
+
+function storeMeta(): StoreMeta {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(FALLBACK_META_KEY) ?? '')
+    if (parsed && typeof parsed === 'object') {
+      const meta = parsed as Partial<StoreMeta>
+      return {
+        fallback: typeof meta.fallback === 'number' && Number.isFinite(meta.fallback) ? meta.fallback : 0,
+        idb: typeof meta.idb === 'number' && Number.isFinite(meta.idb) ? meta.idb : 0,
+      }
+    }
+  } catch { /* storage blocked or absent */ }
+  return { fallback: 0, idb: 0 }
+}
+
+function markStored(which: 'fallback' | 'idb'): void {
+  try {
+    const meta = storeMeta()
+    const ts = Math.max(Date.now(), meta.fallback + 1, meta.idb + 1)
+    localStorage.setItem(FALLBACK_META_KEY, JSON.stringify({ ...meta, [which]: ts }))
+  } catch { /* storage blocked */ }
+}
+
+function fallbackIsNewer(): boolean {
+  const meta = storeMeta()
+  return meta.fallback > meta.idb
 }
 
 // One connection per tab, reused: opening a fresh IDBDatabase per operation
@@ -67,6 +139,9 @@ function openDatabase(): Promise<IDBDatabase> {
       resolve(db)
     }
     request.onerror = () => reject(request.error)
+    // Another connection holds the DB open for a version change: fail so
+    // callers fall back instead of hanging the queue forever.
+    request.onblocked = () => reject(new Error('IndexedDB open blocked.'))
   }).catch((error: unknown) => {
     databasePromise = null
     throw error
@@ -80,11 +155,13 @@ async function readAll(): Promise<ClipboardEntry[]> {
     const db = await openDatabase()
     // new Promise, not Promise.withResolvers: that is ES2024 and missing on
     // Safari < 17.4, where it silently forced the localStorage fallback.
-    return await new Promise<ClipboardEntry[]>((resolve, reject) => {
+    const fromIdb = await new Promise<ClipboardEntry[]>((resolve, reject) => {
       const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll()
-      request.onsuccess = () => resolve(request.result as ClipboardEntry[])
+      request.onsuccess = () => resolve(sane(request.result))
       request.onerror = () => reject(request.error)
     })
+    // A fallback write after the last successful IDB write is newer truth.
+    return fallbackIsNewer() ? fallbackRead() : fromIdb
   } catch {
     return fallbackRead()
   }
@@ -96,9 +173,18 @@ async function readAll(): Promise<ClipboardEntry[]> {
 // `merged` is the desired end state (and the cap); `put` holds the entries that
 // are new or changed. Stored entries absent from `merged` are pruned.
 async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Promise<void> {
-  const next = merged.slice(0, MAX_ENTRIES_TOTAL)
+  // Global prune by recency across all rooms, not storage order.
+  const next = [...sane(merged)]
+    .sort((a, b) => (Number.isFinite(b.createdAt) ? b.createdAt : 0) - (Number.isFinite(a.createdAt) ? a.createdAt : 0))
+    .slice(0, MAX_ENTRIES_TOTAL)
   if (!('indexedDB' in window)) {
     fallbackWrite(next)
+    markStored('fallback')
+    return
+  }
+  if (fallbackIsNewer()) {
+    fallbackWrite(next)
+    markStored('fallback')
     return
   }
   try {
@@ -119,8 +205,13 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
       transaction.onerror = () => reject(transaction.error)
       transaction.onabort = () => reject(transaction.error)
     })
+    markStored('idb')
+    // IDB is authoritative again: drop any stale fallback snapshot so it
+    // can never be read back as truth.
+    removeFallback()
   } catch {
     fallbackWrite(next)
+    markStored('fallback')
   }
 }
 
@@ -133,7 +224,16 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
 let mutationQueue: Promise<void> = Promise.resolve()
 
 function enqueue<T>(operation: () => Promise<T>): Promise<T> {
-  const run = mutationQueue.then(operation, operation)
+  // Same-tab queue plus a Web Lock where available: two tabs of the same
+  // profile must not interleave read-modify-write either.
+  const runLocked = (): Promise<T> => {
+    const locks = typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManager }).locks : undefined
+    if (locks && typeof locks.request === 'function') {
+      return locks.request('airtext-history', operation)
+    }
+    return operation()
+  }
+  const run = mutationQueue.then(runLocked, runLocked)
   mutationQueue = run.then(
     () => undefined,
     () => undefined,
@@ -154,12 +254,16 @@ async function saveEntryImpl(entry: ClipboardEntry, roomId: string): Promise<Cli
   // old items visibly, but rejoining an older room still finds its trail
   // until global pruning drops it.
   const stamped: ClipboardEntry = { ...entry, roomId }
-  const all = await readAll()
+  const all = sane(await readAll())
   const others = all.filter((item) => item.roomId !== roomId)
   const mine = normalize([stamped, ...all.filter((item) => item.roomId === roomId)])
   // Only the new entry needs writing — and only if it survived normalization
-  // (a blank payload would otherwise be stored but never shown).
-  const put = mine.some((item) => item.id === stamped.id) ? [stamped] : []
+  // (a blank payload would otherwise be stored but never shown), and only if
+  // it is not an older replay of an id already stored with newer content.
+  const existing = all.find((item) => item.id === stamped.id)
+  const put = mine.some((item) => item.id === stamped.id) && (!existing || stamped.createdAt >= (existing.createdAt ?? 0))
+    ? [stamped]
+    : []
   await writeChanges(put, [...mine, ...others])
   return mine
 }
@@ -169,7 +273,7 @@ export function saveEntry(entry: ClipboardEntry, roomId: string): Promise<Clipbo
 }
 
 async function deleteEntryImpl(id: string, roomId: string): Promise<ClipboardEntry[]> {
-  const all = await readAll()
+  const all = sane(await readAll())
   const kept = all.filter((item) => !(item.id === id && item.roomId === roomId))
   await writeChanges([], kept)
   return visibleEntries(kept, roomId)
@@ -182,8 +286,9 @@ export function deleteEntry(id: string, roomId: string): Promise<ClipboardEntry[
 /** Clears only the given room when provided; clears everything for legacy callers. */
 async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
   if (!roomId) {
+    removeFallback()
+    try { localStorage.removeItem(FALLBACK_META_KEY) } catch { /* storage blocked */ }
     if (!('indexedDB' in window)) {
-      localStorage.removeItem(FALLBACK_KEY)
       return []
     }
     try {
@@ -193,13 +298,15 @@ async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
         transaction.objectStore(STORE_NAME).clear()
         transaction.oncomplete = () => resolve()
         transaction.onerror = () => reject(transaction.error)
+        transaction.onabort = () => reject(transaction.error)
       })
+      markStored('idb')
     } catch {
-      localStorage.removeItem(FALLBACK_KEY)
+      removeFallback()
     }
     return []
   }
-  const all = await readAll()
+  const all = sane(await readAll())
   const kept = all.filter((item) => item.roomId !== roomId)
   await writeChanges([], kept)
   return []
@@ -211,7 +318,7 @@ export function clearHistory(roomId?: string): Promise<ClipboardEntry[]> {
 
 export function createEntry(text: string, source: ClipboardEntry['source'], image?: string): ClipboardEntry {
   return {
-    id: crypto.randomUUID(),
+    id: newId(),
     text,
     createdAt: Date.now(),
     source,

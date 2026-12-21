@@ -59,7 +59,7 @@
      marks the wordmark, live states and focus — never large surfaces. */
   --ink: #161716;
   --muted: #63655f;   /* prose and meta, ≥5.4:1 on canvas and paper */
-  --faint: #72746e;   /* small labels, ≥4.5:1 on canvas and paper */
+  --faint: #66685f;   /* small labels, ≥4.5:1 on canvas and paper */
   --paper: #ffffff;
   --canvas: #f5f5f3;
   --field: #f5f5f3;
@@ -122,12 +122,14 @@
 [data-theme="dark"] .history-meta { font-weight: 450; letter-spacing: .004em; }
 
 * { box-sizing: border-box; }
-html { min-width: 320px; background: var(--canvas); }
-body { margin: 0; min-width: 320px; min-height: 100vh; }
+html { background: var(--canvas); }
+body { margin: 0; min-height: 100vh; }
 button, input, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .45; }
-button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* --accent-ink, not --accent: the bright accent is only 2.86:1 on canvas,
+   below the 3:1 non-text contrast a focus indicator needs. */
+button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
 ::selection { background: var(--accent-tint); color: var(--ink); }
 input, textarea { caret-color: var(--accent); }
 :root { scrollbar-color: var(--line-strong) transparent; }
@@ -273,7 +275,7 @@ code { font-family: var(--font-mono); }
 .history-head h2 { font-size: 15px; font-weight: 650; }
 .history-head h2 .count-label { margin-left: 8px; color: var(--faint); font-size: 13px; font-weight: 500; }
 .heading-actions { display: flex; align-items: center; gap: 8px; }
-.history-search { width: 200px; height: 34px; padding: 0 12px; font-size: 14px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.history-search { width: 200px; height: 34px; padding: 0 12px; font-size: 16px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius-sm); }
 .history-search::placeholder { color: var(--faint); }
 .clear-button { min-height: 34px; padding: 0 10px; color: var(--muted); font-size: 13px; font-weight: 600; background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); }
 .clear-button:hover { color: var(--danger); background: var(--danger-tint); }
@@ -333,7 +335,8 @@ code { font-family: var(--font-mono); }
 .toast-ghost:hover { opacity: 1; }
 /* The just-arrived row keeps a wash until the next arrival, so View lands visibly. */
 .history-item.is-new { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-.history-item:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.history-item:focus { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
+#history-title:focus { outline: none; }
 
 /* A newly arrived item lands with one soft rise; the list never re-animates. */
 @media (prefers-reduced-motion: no-preference) {
@@ -343,7 +346,7 @@ code { font-family: var(--font-mono); }
 @keyframes land { from { opacity: 0; transform: translateY(6px); } }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
 @keyframes breathe { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
 
 @media (max-width: 640px) {
   .app-shell, .workspace-shell { width: calc(100% - 32px); }
@@ -365,8 +368,8 @@ code { font-family: var(--font-mono); }
 }
 
 @supports (padding: env(safe-area-inset-bottom)) {
-  .app-shell { padding-bottom: calc(32px + env(safe-area-inset-bottom)); }
-  .workspace-shell { padding-bottom: calc(48px + env(safe-area-inset-bottom)); }
+  .app-shell { padding-bottom: calc(32px + env(safe-area-inset-bottom)); padding-top: env(safe-area-inset-top, 0px); padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
+  .workspace-shell { padding-bottom: calc(48px + env(safe-area-inset-bottom)); padding-top: env(safe-area-inset-top, 0px); padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
 }
 
 /* Thumb-sized targets where the pointer is coarse; desktop keeps its density. */

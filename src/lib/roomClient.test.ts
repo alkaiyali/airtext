@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getRoomIdFromCode, MAX_SEALED_LENGTH, MAX_TEXT_LENGTH } from '../types'
-import { deriveSession, exportPublicKey, generateKeyPair, makeConfirm, open } from './crypto'
+import { deriveSession, exportPublicKey, generateKeyPair, makeAckMac, makeConfirm, open } from './crypto'
 import { parseInvite, RoomClient, type RoomClientEvent } from './roomClient'
 
 describe('room invites', () => {
@@ -501,7 +501,7 @@ describe('sendClipboardItem size guard', () => {
     const { client, sent, session, holder, peerPub, ownPublicKey } = await securedClient()
     await client.sendClipboardItem('lost', 1, { text: 'dropped in flight', kind: 'text' })
     await client.sendClipboardItem('acked', 2, { text: 'made it', kind: 'text' })
-    holder.socket?.deliver({ type: 'ack', id: 'acked' })
+    holder.socket?.deliver({ type: 'ack', id: 'acked', mac: await makeAckMac(session.confirmKey, 'acked') })
     await new Promise((resolve) => setTimeout(resolve, 20))
 
     // The link drops and comes back; the peer re-confirms the same session.

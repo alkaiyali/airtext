@@ -17,6 +17,11 @@ export function needsImageDownscale(blob: { type: string; size: number }): boole
 
 async function blobToBitmap(blob: Blob): Promise<ImageBitmap | HTMLImageElement> {
   if (typeof createImageBitmap === 'function') {
+    // Honor EXIF orientation where the platform supports the option, so a
+    // portrait phone photo is not silently re-encoded sideways.
+    try {
+      return await createImageBitmap(blob, { imageOrientation: 'from-image' })
+    } catch { /* fall through to plain bitmap / <img> */ }
     try {
       return await createImageBitmap(blob)
     } catch { /* fall through to <img> */ }
@@ -25,12 +30,17 @@ async function blobToBitmap(blob: Blob): Promise<ImageBitmap | HTMLImageElement>
   try {
     const img = new Image()
     img.decoding = 'async'
+    img.style.imageOrientation = 'from-image'
     img.src = url
     await img.decode()
     return img
   } finally {
     URL.revokeObjectURL(url)
   }
+}
+
+function closeSource(source: ImageBitmap | HTMLImageElement): void {
+  if ('close' in source && typeof source.close === 'function') (source as ImageBitmap).close()
 }
 
 function sourceSize(source: ImageBitmap | HTMLImageElement): { width: number; height: number } {
@@ -57,38 +67,57 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
 
 /**
  * Downscale + recompress an image so camera photos fit the 350KB room budget.
- * Returns a data URL ready to seal and share. Falls back to the original blob
- * when the platform can't decode or encode it.
+ * Returns a data URL ready to seal and share, or throws when the platform
+ * cannot prepare an in-budget result — never the unbounded original.
  */
+// Refuse absurd inputs before the (necessarily full) decode: no legitimate
+// phone photo or screenshot approaches this, and decoding one weapons memory.
+const MAX_INPUT_BYTES = 30_000_000
+
 export async function downscaleToDataUrl(blob: Blob): Promise<string> {
   if (!blob.type.startsWith('image/')) throw new Error('That file is not an image. Choose a photo or screenshot instead.')
+  if (blob.size > MAX_INPUT_BYTES) throw new Error('That image file is too large. Try a smaller photo or a screenshot crop.')
   // Normalize huge dimensions even under the byte budget: a 12MP PNG under
   // 350KB is rare, but a cheap resize saves IndexedDB quota and transfer time.
   const source = await blobToBitmap(blob)
-  const { width, height } = sourceSize(source)
-  const scale = Math.min(1, MAX_DIMENSION / Math.max(width || 1, height || 1))
-  const targetWidth = Math.max(1, Math.round(width * scale))
-  const targetHeight = Math.max(1, Math.round(height * scale))
+  try {
+    const { width, height } = sourceSize(source)
+    if (!width || !height) throw new Error('This image could not be prepared to share.')
 
-  const canvas = document.createElement('canvas')
-  canvas.width = targetWidth
-  canvas.height = targetHeight
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return await originalToDataUrl(blob)
-  ctx.drawImage(source as CanvasImageSource, 0, 0, targetWidth, targetHeight)
-  if ('close' in source && typeof source.close === 'function') (source as ImageBitmap).close()
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('This image could not be prepared to share.')
 
-  // Prefer WebP, fall back to JPEG for screenshots with transparency loss
-  // accepted in exchange for fitting the room budget.
-  for (const type of ['image/webp', 'image/jpeg']) {
-    for (const quality of [0.82, 0.68, 0.55, 0.42]) {
-      const out = await canvasToBlob(canvas, type, quality)
-      if (out && out.size <= MAX_IMAGE_BYTES) return await originalToDataUrl(out)
+    // Prefer WebP, fall back to JPEG for screenshots with transparency loss
+    // accepted in exchange for fitting the room budget. If the largest size
+    // still overflows at every quality, shrink the canvas instead of
+    // returning an oversized "compressed" file or giving up.
+    for (const maxEdge of [MAX_DIMENSION, 1200, 800, 400]) {
+      const scale = Math.min(1, maxEdge / Math.max(width, height))
+      const targetWidth = Math.max(1, Math.round(width * scale))
+      const targetHeight = Math.max(1, Math.round(height * scale))
+      canvas.width = targetWidth
+      canvas.height = targetHeight
+      for (const type of ['image/webp', 'image/jpeg']) {
+        // JPEG has no transparency: matte transparent areas white instead of
+        // the canvas-default black.
+        if (type === 'image/jpeg') {
+          ctx.fillStyle = '#ffffff'
+          ctx.fillRect(0, 0, targetWidth, targetHeight)
+        } else {
+          ctx.clearRect(0, 0, targetWidth, targetHeight)
+        }
+        ctx.drawImage(source as CanvasImageSource, 0, 0, targetWidth, targetHeight)
+        for (const quality of [0.82, 0.68, 0.55, 0.42]) {
+          const out = await canvasToBlob(canvas, type, quality)
+          if (out && out.size <= MAX_IMAGE_BYTES) return await originalToDataUrl(out)
+        }
+      }
     }
+    throw new Error(`This image is still too large after compressing. Try a smaller one, or take a new photo.`)
+  } finally {
+    closeSource(source)
   }
-  const fallback = await canvasToBlob(canvas, 'image/jpeg', 0.35)
-  if (fallback && fallback.size <= MAX_IMAGE_BYTES * 1.1) return await originalToDataUrl(fallback)
-  throw new Error(`This image is still too large after compressing. Try a smaller one, or take a new photo.`)
 }
 
 /**
@@ -104,7 +133,13 @@ export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
   try {
     const { width, height } = sourceSize(source)
     if (!width || !height || width * height > MAX_COPY_PIXELS) throw new Error('Image is too large to copy as a picture.')
-    if (blob.type === 'image/png') return blob
+    if (blob.type === 'image/png') {
+      // Trust bytes, not the declared MIME: a mislabeled blob handed to the
+      // OS as PNG makes the clipboard write fail outright.
+      const signature = new Uint8Array(await blob.slice(0, 8).arrayBuffer())
+      const isPng = signature.length === 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => signature[index] === byte)
+      if (isPng) return blob
+    }
     const canvas = document.createElement('canvas')
     canvas.width = width
     canvas.height = height
@@ -115,7 +150,7 @@ export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
     if (!png) throw new Error('Could not prepare that image to copy.')
     return png
   } finally {
-    if ('close' in source && typeof source.close === 'function') (source as ImageBitmap).close()
+    closeSource(source)
   }
 }
 

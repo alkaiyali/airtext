@@ -1,16 +1,15 @@
-/* eslint-disable no-undef */
 // Generates the PWA icon as a PNG. Run with Node.
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { deflateSync } from 'node:zlib'
 
-const sizes = [192, 512]
+const sizes = [180, 192, 512]
 mkdirSync('public/icons', { recursive: true })
 
 function makeIcon(size) {
   const width = size
   const height = size
-  const bg = [244, 240, 232] // paper
-  const fg = [212, 105, 66] // accent
+  const bg = [245, 245, 243] // --canvas #f5f5f3
+  const fg = [255, 90, 31] // --accent #ff5a1f
   const rows = []
   for (let y = 0; y < height; y++) {
     const row = Buffer.alloc(width * 4)

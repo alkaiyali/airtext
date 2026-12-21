@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrivalNotice } from './components/ArrivalNotice'
 import { ClipboardComposer } from './components/ClipboardComposer'
 import { ClipboardHistory } from './components/ClipboardHistory'
@@ -9,6 +9,7 @@ import { createEntry, loadHistory, saveEntry, clearHistory, deleteEntry } from '
 import { preferredDevice } from './lib/device'
 import { copyEntry } from './lib/clipboard'
 import { RoomClient, parseInvite } from './lib/roomClient'
+import { newId } from './lib/ids'
 import type { ClipboardEntry, DeviceKind, RoomStatus } from './types'
 import { createRoomCode, isSafeImageDataUrl } from './types'
 
@@ -43,12 +44,17 @@ function loadSavedRoom(): SavedRoom | null {
     const raw = localStorage.getItem(ROOM_KEY)
     if (!raw) return null
     const saved = JSON.parse(raw) as SavedRoom
-    if (typeof saved.code !== 'string' || (saved.device !== 'desktop' && saved.device !== 'phone')) return null
+    const code = typeof saved.code === 'string' ? saved.code.toUpperCase() : ''
+    // A missing/non-numeric ts made the expiry comparison NaN (never
+    // expires); an implausible code stranded the pairing screen on a dead
+    // Retry. Validate the whole shape or discard.
+    if (!/^[A-Z0-9]{8}$/.test(code) || (saved.device !== 'desktop' && saved.device !== 'phone')) return null
+    if (typeof saved.ts !== 'number' || !Number.isFinite(saved.ts) || saved.ts > Date.now() + 60_000) return null
     if (Date.now() - saved.ts > ROOM_MAX_AGE_MS) {
       localStorage.removeItem(ROOM_KEY)
       return null
     }
-    return saved
+    return { ...saved, code }
   } catch {
     return null
   }
@@ -67,11 +73,11 @@ function resumeTokenFor(code: string, device: DeviceKind): string {
   try {
     const existing = sessionStorage.getItem(key)
     if (existing) return existing
-    const fresh = crypto.randomUUID()
+    const fresh = newId()
     sessionStorage.setItem(key, fresh)
     return fresh
   } catch {
-    return crypto.randomUUID()
+    return newId()
   }
 }
 
@@ -79,14 +85,10 @@ function clearSavedRoom(): void {
   localStorage.removeItem(ROOM_KEY)
 }
 
-// Invites arrive as ?join=CODE (QR links). The hash form is still parsed for
-// tolerance, but the query form is what phones reliably deliver after a scan.
+// Invites arrive as ?join=CODE (QR links). Reuse parseInvite so the URL path
+// normalizes exactly like scanned/manual codes (trim, grouping, hash form).
 function inviteFromLocation(): string {
-  const params = new URLSearchParams(window.location.search)
-  const fromQuery = params.get('join')?.toUpperCase() ?? ''
-  if (/^[A-Z0-9]{8}$/.test(fromQuery)) return fromQuery
-  const match = /^#join=([A-Z0-9]{8})$/i.exec(window.location.hash)
-  return match ? match[1].toUpperCase() : ''
+  return parseInvite(window.location.href) ?? ''
 }
 
 // Titles name the state, not just the product: browser tabs, history, and the
@@ -101,6 +103,30 @@ function documentTitle(showWorkspace: boolean, device: DeviceKind | null, status
   if (device === 'desktop') return failed ? 'Connection issue · airtext' : 'Waiting for your phone · airtext'
   if (device === 'phone') return status === 'connecting' || status === 'waiting' ? 'Waiting for the computer · airtext' : 'Join a room · airtext'
   return BASE_TITLE
+}
+
+/** A failed lazy pairing-screen chunk (stale tab after a deploy, offline
+ * first visit) throws through Suspense — without a boundary it blanks the
+ * whole app. Offer reload / start-over instead. Keyed by device in App so
+ * choosing the other path remounts it fresh. */
+class PairingBoundary extends Component<{ children: ReactNode; onReset: () => void }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true }
+  }
+  render(): ReactNode {
+    if (!this.state.failed) return this.props.children
+    return (
+      <div className="screen" role="alert">
+        <h1>The pairing screen could not load</h1>
+        <p className="lede">This usually fixes itself with a reload — the app may have updated while this tab was open.</p>
+        <div className="option-list" style={{ padding: 16, display: 'grid', gap: 12 }}>
+          <button className="primary-button" type="button" onClick={() => window.location.reload()}>Reload airtext</button>
+          <button className="secondary-button" type="button" onClick={this.props.onReset}>Start over</button>
+        </div>
+      </div>
+    )
+  }
 }
 
 function App() {
@@ -138,7 +164,13 @@ function App() {
   // never the content: tab history is shoulder-surfable.
   const [unread, setUnread] = useState(0)
   const [tabHidden, setTabHidden] = useState(() => (typeof document !== 'undefined' ? document.hidden : false))
+  const [historyQuery, setHistoryQuery] = useState('')
   const arrivalTimerRef = useRef<number | undefined>(undefined)
+  const arrivalCopyTimerRef = useRef<number | undefined>(undefined)
+  const arrivalCopySeqRef = useRef(0)
+  /** True while the user is interacting with the toast (hover/focus): its
+   * auto-dismiss must not fire mid-tab-through. */
+  const arrivalHoldRef = useRef(false)
   // The room code in which the other device has actually been present. Scoped
   // to the code so a fresh join cannot inherit another room's connected state;
   // a saved room (reload) is trusted to keep its workspace during reconnect,
@@ -181,6 +213,41 @@ function App() {
     return () => { cancelled = true }
   }, [roomCode])
 
+  const armArrivalTimer = useCallback((entryId: string): void => {
+    if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
+    const fire = (): void => {
+      // Never expire out from under a user who is interacting with the toast.
+      if (arrivalHoldRef.current) {
+        arrivalTimerRef.current = window.setTimeout(fire, 8000)
+        return
+      }
+      setLastArrival((current) => (current?.id === entryId ? null : current))
+    }
+    arrivalTimerRef.current = window.setTimeout(fire, 8000)
+  }, [])
+
+  function dismissArrivalState(): void {
+    if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
+    arrivalTimerRef.current = undefined
+    if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
+    arrivalCopyTimerRef.current = undefined
+    arrivalCopySeqRef.current += 1
+    setLastArrival(null)
+    setArrivalCopied(false)
+    setUnread(0)
+  }
+
+  function holdArrival(): void {
+    arrivalHoldRef.current = true
+    if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
+    arrivalTimerRef.current = undefined
+  }
+
+  function releaseArrival(): void {
+    arrivalHoldRef.current = false
+    if (lastArrival) armArrivalTimer(lastArrival.id)
+  }
+
   const connect = useCallback((code: string, nextDevice: DeviceKind): void => {
     const parsed = parseInvite(code)
     if (!parsed) {
@@ -212,6 +279,7 @@ function App() {
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
+    setHistoryQuery('')
     const nextClient = new RoomClient(parsed, nextDevice, undefined, resumeTokenFor(parsed, nextDevice))
     clientRef.current = nextClient
     nextClient.subscribe((event) => {
@@ -227,7 +295,7 @@ function App() {
         const image = payload.kind === 'image' && isSafeImageDataUrl(payload.image) ? payload.image : undefined
         if (payload.kind === 'image' && !image && !payload.text) return
         const entry: ClipboardEntry = {
-          id: typeof payload.id === 'string' ? payload.id : crypto.randomUUID(),
+          id: typeof payload.id === 'string' ? payload.id : newId(),
           text: payload.text,
           createdAt: typeof payload.createdAt === 'number' ? payload.createdAt : Date.now(),
           source: 'other device',
@@ -244,10 +312,10 @@ function App() {
         // while hidden; vibration covers the phone-in-pocket case.
         setLastArrival(entry)
         setArrivalCopied(false)
-        if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
-        arrivalTimerRef.current = window.setTimeout(() => {
-          setLastArrival((current) => (current?.id === entry.id ? null : current))
-        }, 8000)
+        if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
+        armArrivalTimer(entry.id)
+        // Activity keeps a saved room rejoinsble past the client-side expiry.
+        saveRoom(parsed, nextDevice)
         try {
           const withVibrate = navigator as Navigator & { vibrate?: (pattern: number) => boolean }
           withVibrate.vibrate?.(15)
@@ -270,12 +338,20 @@ function App() {
         setSecure(true)
         setMatchCode(event.fingerprint)
         matchCodeRef.current = event.fingerprint
+        // A different fingerprint is a different peer: no inherited trust.
+        // The same fingerprint re-securing keeps its confirmation.
+        if (confirmedMatchCodeRef.current && confirmedMatchCodeRef.current !== event.fingerprint) {
+          confirmedMatchCodeRef.current = ''
+          setConfirmedMatchCode('')
+        }
+        saveRoom(parsed, nextDevice)
       } else if (event.type === 'unsecure') {
         setSecure(false)
         // Keep the displayed code for continuity, but block auto-copy while the
         // channel is not currently proven.
         matchCodeRef.current = ''
       } else if (event.type === 'cleared') {
+        dismissArrivalState()
         clearHistory(parsed).then((next) => {
           if (roomCodeRef.current !== parsed) return
           setHistory(next)
@@ -291,7 +367,7 @@ function App() {
     saveRoom(parsed, nextDevice)
     nextClient.connect()
     if (window.location.search || window.location.hash) window.history.replaceState({}, '', window.location.pathname)
-  }, [])
+  }, [armArrivalTimer])
 
   // Rejoin a saved room after a reload: opening the socket is external sync,
   // so a setState-in-effect here is intentional.
@@ -351,15 +427,26 @@ function App() {
     setInitialInvite('')
     if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
     arrivalTimerRef.current = undefined
+    if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
+    arrivalCopyTimerRef.current = undefined
+    arrivalCopySeqRef.current += 1
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
+    setHistoryQuery('')
     clearSavedRoom()
     if (window.location.search || window.location.hash) window.history.replaceState({}, '', window.location.pathname)
   }
 
   function retry(): void {
-    clientRef.current?.retry()
+    if (clientRef.current) {
+      clientRef.current.retry()
+      return
+    }
+    // No client (e.g. a saved room that failed validation at load): rebuild
+    // from storage instead of a dead button.
+    const saved = loadSavedRoom()
+    if (saved) connect(saved.code, saved.device)
   }
 
   function startHosting(): void {
@@ -385,10 +472,14 @@ function App() {
     // once sealed, channel changed under us), and a saved-but-unsent entry
     // is indistinguishable from a delivered one in history.
     await activeClient.sendClipboardItem(entry.id, entry.createdAt, { text: entry.text, image: entry.image, kind: entry.kind })
+    // Guard BEFORE persisting: leaving/clearing while sealing must not
+    // resurrect an unsent (or just-cleared) entry into local history.
+    if (roomCodeRef.current !== activeRoom || clientRef.current !== activeClient) return
     const next = await saveEntry(entry, activeRoom)
     if (roomCodeRef.current !== activeRoom || clientRef.current !== activeClient) return
     setHistory(next)
     setHistoryCleared(false)
+    if (deviceRef.current) saveRoom(activeRoom, deviceRef.current)
   }
 
   async function clearAllHistory(): Promise<void> {
@@ -397,7 +488,13 @@ function App() {
     if (roomCodeRef.current !== activeRoom) return
     setHistory(next)
     setHistoryCleared(true)
-    await clientRef.current?.sendClearHistory()
+    dismissArrivalState()
+    // Only claim the peer was cleared when the sealed control actually went
+    // out on a live secure channel.
+    const sent = (await clientRef.current?.sendClearHistory()) ?? false
+    if (!sent && roomCodeRef.current === activeRoom) {
+      setNotice('Cleared on this screen. The other screen could not be reached to clear its copy.')
+    }
   }
 
   async function deleteHistoryItem(id: string): Promise<void> {
@@ -413,35 +510,60 @@ function App() {
   }
 
   function confirmMatch(): void {
-    clientRef.current?.confirmMatch()
+    const client = clientRef.current
+    // The client silently no-ops unless secure; mirror that here instead of
+    // recording a confirmation that never happened.
+    if (!client?.isSecure() || !matchCode) return
+    // Record BEFORE the client releases held items: its confirmMatch fires
+    // the decrypted handler synchronously, and auto-copy must already see
+    // this confirmation.
     confirmedMatchCodeRef.current = matchCode
     setConfirmedMatchCode(matchCode)
+    client.confirmMatch()
   }
 
   function dismissArrival(): void {
-    if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
-    arrivalTimerRef.current = undefined
-    setLastArrival(null)
-    setArrivalCopied(false)
+    dismissArrivalState()
   }
 
   async function copyArrival(): Promise<void> {
     if (!lastArrival) return
-    const result = await copyEntry(lastArrival)
+    const entry = lastArrival
+    const seq = ++arrivalCopySeqRef.current
+    const result = await copyEntry(entry)
+    // A newer arrival may have replaced the toast while copying.
+    if (seq !== arrivalCopySeqRef.current) return
     if (result.ok) {
       setArrivalCopied(true)
-      window.setTimeout(() => setArrivalCopied(false), 1600)
+      if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
+      arrivalCopyTimerRef.current = window.setTimeout(() => {
+        if (seq === arrivalCopySeqRef.current) setArrivalCopied(false)
+      }, 1600)
+    } else {
+      setNotice(result.message)
     }
   }
 
   function viewArrival(): void {
     if (!lastArrival) return
     setUnread(0)
-    const element = document.getElementById(`history-${lastArrival.id}`)
-    if (!element) return
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    element.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
-    element.focus({ preventScroll: true })
+    const id = lastArrival.id
+    const land = (): boolean => {
+      const element = document.getElementById(`history-${id}`)
+      if (!element) return false
+      const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      element.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
+      element.focus({ preventScroll: true })
+      return true
+    }
+    if (!land()) {
+      // An active history search may be filtering the arrival out; clearing
+      // it makes the row exist, then land on it after the re-render.
+      setHistoryQuery('')
+      window.setTimeout(() => {
+        if (!land()) document.querySelector<HTMLInputElement>('.history-search')?.focus()
+      }, 50)
+    }
   }
 
   function workspace(): React.JSX.Element {
@@ -487,7 +609,7 @@ function App() {
           </section>
         ) : null}
         <ClipboardComposer onShare={share} canShare={canShare} notice={notice} blockedMessage={secure && matchCode && !matchConfirmed ? 'Confirm the match code above to enable sharing.' : undefined} />
-        <ClipboardHistory entries={history} cleared={historyCleared} onClear={clearAllHistory} onDelete={deleteHistoryItem} deliveredIds={deliveredIds} highlightId={lastArrival?.id ?? ''} />
+        <ClipboardHistory entries={history} cleared={historyCleared} onClear={clearAllHistory} onDelete={deleteHistoryItem} deliveredIds={deliveredIds} highlightId={lastArrival?.id ?? ''} query={historyQuery} onQueryChange={setHistoryQuery} />
         <footer className="workspace-footer"><LockIcon size={14} /><p><strong>Private by default.</strong> Each visit makes fresh encryption keys, and your history lives only in this browser. Rooms close 30 minutes after both devices leave.</p></footer>
         {lastArrival ? (
           <ArrivalNotice
@@ -499,17 +621,20 @@ function App() {
             onView={viewArrival}
             onDismiss={dismissArrival}
             onEnableAutoCopy={toggleAutoCopy}
+            onHold={holdArrival}
+            onRelease={releaseArrival}
           />
         ) : null}
       </main>
     )
   }
 
-  // Desktop shows the QR pairing screen until actually connected; the phone
-  // stays on the workspace during reconnect attempts instead of losing the
-  // room, but only after a peer has actually been present — a fresh join waits
-  // on the join screen where a wrong code is visible and reversible.
-  const showWorkspace = status === 'connected' || (device === 'phone' && peerRoom === roomCode && client !== null && status !== 'idle')
+  // Both devices show the QR pairing screen until a peer has actually been
+  // present (peerRoom), then stay on the workspace during reconnect attempts
+  // instead of losing the room — and, on desktop, the unsent composer draft
+  // with it. A fresh join/host still waits on the pairing screen where a
+  // wrong code is visible and reversible.
+  const showWorkspace = status === 'connected' || (peerRoom === roomCode && client !== null && status !== 'idle' && roomCode !== '')
 
   // Tabs, history entries, and the PWA task switcher follow the room state.
   // While hidden, the title counts unseen arrivals (never their content).
@@ -539,13 +664,15 @@ function App() {
         <span className="wordmark">airtext<span aria-hidden="true">·</span></span>
         <div className="app-header-actions">{themeButton()}</div>
       </header>
-      <Suspense fallback={<p className="lede screen">Loading…</p>}>
-        {device === null
-          ? <ModeChooser preferred={preferred} onChoose={(next) => { if (next === 'desktop') startHosting(); else setDevice(next) }} />
-          : device === 'desktop'
-            ? <HostPairing code={hostCode} status={status} errorMessage={statusMessage} onRetry={retry} onReset={reset} />
-            : <JoinScanner status={status} initialCode={initialInvite} errorMessage={statusMessage} onRetry={retry} onConnect={(code) => connect(code, 'phone')} onReset={reset} />}
-      </Suspense>
+      <PairingBoundary key={device ?? 'chooser'} onReset={reset}>
+        <Suspense fallback={<p className="lede screen">Loading…</p>}>
+          {device === null
+            ? <ModeChooser preferred={preferred} onChoose={(next) => { if (next === 'desktop') startHosting(); else setDevice(next) }} />
+            : device === 'desktop'
+              ? <HostPairing code={hostCode} status={status} errorMessage={statusMessage} onRetry={retry} onReset={reset} />
+              : <JoinScanner status={status} initialCode={initialInvite} errorMessage={statusMessage} onRetry={retry} onConnect={(code) => connect(code, 'phone')} onReset={reset} />}
+        </Suspense>
+      </PairingBoundary>
       {device !== null && !showWorkspace ? <button className="back-button" type="button" onClick={reset}><ArrowLeftIcon /> Choose another device</button> : null}
     </main>
   )

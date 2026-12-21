@@ -38,10 +38,12 @@ export function contentSecurityPolicy(requestUrl: string): string {
 
 function withSecurityHeaders(response: Response, requestUrl: string): Response {
   const headers = new Headers(response.headers)
+  // The Worker's values always win: _headers mirrors these for direct asset
+  // serving, and a weaker mirror must never silently override the worker.
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
-    if (!headers.has(name)) headers.set(name, value)
+    headers.set(name, value)
   }
-  if (!headers.has('Content-Security-Policy')) headers.set('Content-Security-Policy', contentSecurityPolicy(requestUrl))
+  headers.set('Content-Security-Policy', contentSecurityPolicy(requestUrl))
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 
@@ -53,8 +55,10 @@ export function limiterKey(ip: string): string {
   // Cloudflare normally returns IPv4 as a dotted quad, but if it ever presents
   // an IPv4-mapped IPv6 address, every mapped address would otherwise collapse
   // into the same 0:0:0:0::/64 bucket and exhaust one global room budget.
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(lower)
-  if (mapped) return mapped[1]
+  // Handle every mapped spelling — dotted, hex-compressed, and expanded —
+  // by reducing the last 32 bits to a dotted quad.
+  const mapped = ipv4MappedAddress(lower)
+  if (mapped) return mapped
   if (!lower.includes(':')) return lower
   const [head, tail = ''] = lower.split('::')
   const headGroups = head ? head.split(':') : []
@@ -64,9 +68,37 @@ export function limiterKey(ip: string): string {
   return `${groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, '')).join(':')}::/64`
 }
 
+/** Dotted quad if `ip` is an IPv4-mapped IPv6 address (::ffff:a.b.c.d in
+ * dotted, hex, or expanded form), else null. */
+function ipv4MappedAddress(ip: string): string | null {
+  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip)
+  if (dotted) return dotted[1]
+  // Expand to eight groups, converting a dotted tail to two hex groups.
+  const dottedTail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  let normalized = ip
+  if (dottedTail) {
+    const [a, b, c, d] = dottedTail.slice(1).map(Number)
+    const hi = ((a << 8) | b).toString(16)
+    const lo = ((c << 8) | d).toString(16)
+    normalized = `${ip.slice(0, dottedTail.index)}${hi}:${lo}`
+  }
+  const [head, tail = ''] = normalized.split('::')
+  const headGroups = head ? head.split(':') : []
+  const tailGroups = normalized.includes('::') && tail ? tail.split(':') : []
+  if (headGroups.length + tailGroups.length > 8) return null
+  const groups = [...headGroups, ...Array<string>(8 - headGroups.length - tailGroups.length).fill('0'), ...tailGroups]
+  if (groups.length !== 8 || groups.slice(0, 5).some((group) => Number.parseInt(group || '0', 16) !== 0)) return null
+  if (Number.parseInt(groups[5], 16) !== 0xffff) return null
+  const hi = Number.parseInt(groups[6], 16)
+  const lo = Number.parseInt(groups[7], 16)
+  if (Number.isNaN(hi) || Number.isNaN(lo)) return null
+  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`
+}
+
 function clientKey(request: Request): string {
   const ip = request.headers.get('CF-Connecting-IP') ?? ''
-  return ip ? limiterKey(ip) : ''
+  // No address header: one bounded shared bucket, not a free pass.
+  return ip ? limiterKey(ip) : 'unknown'
 }
 
 export default {

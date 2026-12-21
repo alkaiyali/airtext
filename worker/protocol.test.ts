@@ -1,5 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import { MAX_SEALED_LENGTH, parseClientMessage } from './protocol'
+import {
+  MAX_CONFIRM_LENGTH,
+  MAX_ID_LENGTH,
+  MAX_CONTROL_FRAME_LENGTH,
+  MAX_PUBKEY_LENGTH,
+  MAX_RESUME_LENGTH,
+  MAX_SEALED_CONTROL_LENGTH,
+  MAX_SEALED_LENGTH,
+  MAX_TIMESTAMP,
+  parseClientMessage,
+} from './protocol'
+
+// The client suite (src/types.test.ts) pins the same literals: changing a
+// bound on only one side breaks one of the two suites instead of letting
+// the wire protocol drift silently.
+describe('protocol bounds', () => {
+  it('match the client-side literals in src/types.ts', () => {
+    expect(MAX_SEALED_LENGTH).toBe(900_000)
+    expect(MAX_PUBKEY_LENGTH).toBe(256)
+    expect(MAX_CONFIRM_LENGTH).toBe(128)
+    expect(MAX_ID_LENGTH).toBe(80)
+    expect(MAX_SEALED_CONTROL_LENGTH).toBe(512)
+    expect(MAX_RESUME_LENGTH).toBe(64)
+    expect(MAX_TIMESTAMP).toBe(8_640_000_000_000_000)
+    expect(MAX_CONTROL_FRAME_LENGTH).toBe(2_048)
+  })
+})
 
 describe('worker protocol', () => {
   it('accepts hello and sealed clipboard messages', () => {

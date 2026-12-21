@@ -11,6 +11,10 @@ interface ArrivalNoticeProps {
   onView: () => void
   onDismiss: () => void
   onEnableAutoCopy: () => void
+  /** Interaction started (hover/focus inside): pause auto-dismiss. */
+  onHold?: () => void
+  /** Interaction ended: resume auto-dismiss. */
+  onRelease?: () => void
 }
 
 function snippetFor(entry: ClipboardEntry): string {
@@ -28,9 +32,20 @@ function snippetFor(entry: ClipboardEntry): string {
  * copies without scrolling, and offers the auto-copy opt-in exactly once the
  * user has seen value — not before.
  */
-export function ArrivalNotice({ entry, peerName, copied, autoCopy, onCopy, onView, onDismiss, onEnableAutoCopy }: ArrivalNoticeProps) {
+export function ArrivalNotice({ entry, peerName, copied, autoCopy, onCopy, onView, onDismiss, onEnableAutoCopy, onHold, onRelease }: ArrivalNoticeProps) {
   return (
-    <div className="arrival-toast" role="status" aria-live="polite">
+    <div
+      className="arrival-toast"
+      role="status"
+      aria-live="polite"
+      onMouseEnter={onHold}
+      onMouseLeave={onRelease}
+      onFocus={onHold}
+      onBlur={(event) => {
+        // Focus moving between toast buttons is still interaction.
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onRelease?.()
+      }}
+    >
       <div className="arrival-text">
         <strong>New from {peerName}</strong>
         <span className="arrival-snippet">{snippetFor(entry)}</span>

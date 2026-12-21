@@ -1,4 +1,3 @@
-/* eslint-disable no-undef */
 // Copies the self-hosted Instrument Sans files (SIL OFL-1.1) out of the
 // @fontsource-variable package into public/fonts, so the app serves one
 // deliberate face from its own origin — no third-party requests at runtime.
