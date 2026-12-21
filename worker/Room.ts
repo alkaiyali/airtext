@@ -125,8 +125,10 @@ export function roomLimitMessage(retryAfterSeconds: number): string {
 export class Room {
   private readonly peers = new Map<WebSocket, Attachment>()
   private readonly deviceBuckets = new Map<string, DeviceBucket>()
+  // Memory-only dedupe: persisting this set cost a storage write per
+  // clipboard item (the tightest free-tier meter) to save one wasted decrypt
+  // + re-ack after an eviction — the receiver dedupes by sealed id anyway.
   private readonly seenClipboardIds = new Set<string>()
-  private seenLoaded: Promise<void> | null = null
   /** Set once this room has been counted against its creator's network. */
   private created = false
   private creation: Promise<number> | null = null
@@ -255,7 +257,6 @@ export class Room {
   }
 
   async webSocketMessage(socket: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-    await this.ensureSeenLoaded()
     let attachment = this.peers.get(socket)
     if (!attachment) {
       attachment = blankAttachment(0)
@@ -359,7 +360,10 @@ export class Room {
         return
       }
       attachment.lastPingAt = now
-      this.persist(socket, attachment)
+      // No second persist here: the handler-top persist already serialized
+      // this attachment for this message; lastPingAt rides the next one.
+      // After a hibernation restore it is one ping stale, which the 1s ping
+      // floor tolerates trivially.
       this.safeSend(socket, encode({ type: 'pong', timestamp: message.timestamp }))
       return
     }
@@ -398,9 +402,6 @@ export class Room {
         return
       }
       this.rememberClipboardId(message.id)
-      // Persist before forwarding so an eviction right after this handler
-      // cannot forget the retry (room storage is wiped on reap).
-      await this.persistSeen()
       this.broadcast({ ...message, type: 'clipboard-item', source: attachment.device }, socket)
     }
     if (message.type === 'key-exchange') {
@@ -521,7 +522,6 @@ export class Room {
       this.created = false
       this.creation = null
       this.seenClipboardIds.clear()
-      this.seenLoaded = null
       this.deviceBuckets.clear()
       await this.state.storage.deleteAll()
       return
@@ -613,29 +613,6 @@ export class Room {
       bucket.lastViolationAt = 0
     }
     return bucket
-  }
-
-  private async ensureSeenLoaded(): Promise<void> {
-    this.seenLoaded ??= (async () => {
-      try {
-        const stored = await this.state.storage.get<unknown>('seenClipboardIds')
-        if (Array.isArray(stored)) {
-          for (const id of stored) {
-            if (typeof id === 'string') this.seenClipboardIds.add(id)
-          }
-        }
-      } catch { /* storage unavailable in some test fakes: memory-only */ }
-    })()
-    await this.seenLoaded
-  }
-
-  /** Awaited by the clipboard branch before broadcast: a fire-and-forget
-   * put can be lost when the DO is evicted right after the handler returns —
-   * exactly the lost-ack-across-eviction case persistence exists for. */
-  private async persistSeen(): Promise<void> {
-    try {
-      await this.state.storage.put('seenClipboardIds', [...this.seenClipboardIds])
-    } catch { /* storage unavailable */ }
   }
 
   /** Send on a socket that must not throw into the handler: a dead socket is
