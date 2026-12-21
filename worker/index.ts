@@ -36,6 +36,23 @@ export function contentSecurityPolicy(requestUrl: string): string {
   )
 }
 
+/** Browser-facing URL: wrangler dev with a custom-domain route can report the
+ * production host in request.url while the browser is on localhost. Use the
+ * validated Host header when it differs, so CSP (and its socket origin) still
+ * pins to the host actually serving the page. */
+export function effectiveRequestUrl(request: Request): string {
+  const url = new URL(request.url)
+  const host = request.headers.get('Host')
+  if (
+    host &&
+    host.toLowerCase() !== url.host.toLowerCase() &&
+    /^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/.test(host)
+  ) {
+    url.host = host
+  }
+  return url.toString()
+}
+
 function withSecurityHeaders(response: Response, requestUrl: string): Response {
   const headers = new Headers(response.headers)
   // The Worker's values always win: _headers mirrors these for direct asset
@@ -124,17 +141,18 @@ export default {
     } catch (error) {
       // Details go to the Worker logs, never to the client.
       console.error('airtext error', error)
-      return withSecurityHeaders(new Response('Something went wrong. Try again in a moment.', { status: 500 }), request.url)
+      return withSecurityHeaders(new Response('Something went wrong. Try again in a moment.', { status: 500 }), effectiveRequestUrl(request))
     }
   },
 }
 
 async function handleFetch(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url)
+  const effectiveUrl = effectiveRequestUrl(request)
   const roomMatch = url.pathname.match(/^\/room\/([A-Z0-9]{8})$/i)
   if (roomMatch) {
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return withSecurityHeaders(new Response('WebSocket upgrade required', { status: 426 }), request.url)
+      return withSecurityHeaders(new Response('WebSocket upgrade required', { status: 426 }), effectiveUrl)
     }
     // The room decides whether this upgrade creates it (counted against the
     // network) or joins/reconnects to it (free), so it needs the network key.
@@ -148,9 +166,9 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
       return await env.ROOMS.get(roomId).fetch(forwarded)
     } catch (error) {
       console.error('airtext room error', error)
-      return withSecurityHeaders(new Response('Could not open the room. Try again in a moment.', { status: 500 }), request.url)
+      return withSecurityHeaders(new Response('Could not open the room. Try again in a moment.', { status: 500 }), effectiveUrl)
     }
   }
 
-  return withSecurityHeaders(await env.ASSETS.fetch(request), request.url)
+  return withSecurityHeaders(await env.ASSETS.fetch(request), effectiveUrl)
 }

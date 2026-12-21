@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { CheckIcon, CopyIcon } from './icons'
 import type { ClipboardEntry } from '../types'
 
@@ -39,11 +39,22 @@ export function ArrivalNotice({ entry, peerName, copied, autoCopy, onCopy, onVie
   // and unmount the focused control under the user.
   const hoveredRef = useRef(false)
   const focusedRef = useRef(false)
+  const containerRef = useRef<HTMLDivElement>(null)
   function releaseIfIdle(): void {
+    // Reconcile focus against the DOM: a focused button removed by a prop
+    // change (Auto-copy disappearing) fires no blur, so the ref alone would
+    // hold the toast open forever.
+    if (focusedRef.current && !containerRef.current?.contains(document.activeElement)) focusedRef.current = false
     if (!hoveredRef.current && !focusedRef.current) onRelease?.()
   }
+  useEffect(() => {
+    if (!focusedRef.current || containerRef.current?.contains(document.activeElement)) return
+    focusedRef.current = false
+    if (!hoveredRef.current) onRelease?.()
+  }, [autoCopy, copied, onRelease])
   return (
     <div
+      ref={containerRef}
       className="arrival-toast"
       role="status"
       aria-live="polite"

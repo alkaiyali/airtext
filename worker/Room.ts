@@ -28,6 +28,9 @@ interface Attachment {
   lastClearAt?: number
   /** Garbage/rate-limit strikes; the socket is shed past the cap. */
   violations: number
+  /** Tombstone persisted by forget(): a socket that was removed must stay
+   * retired even if the Durable Object hibernates while its close completes. */
+  retired?: boolean
 }
 
 /** Per-device budgets that survive socket churn: without them, reconnecting
@@ -150,11 +153,19 @@ export class Room {
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {
     // Restore peer state after hibernation so connections survive the DO
     // being evicted from memory (WebSocket Hibernation API).
+    let droppedRestored = false
     for (const socket of this.state.getWebSockets()) {
-      // getWebSockets() can include sockets that are already closing (closed
-      // by us before eviction): restoring one would resurrect a dead peer.
-      if (typeof socket.readyState === 'number' && socket.readyState !== 1) continue
       const attachment = socket.deserializeAttachment() as Attachment | null
+      // getWebSockets() can include sockets that are closing or were retired
+      // by us (tombstoned) before eviction: restoring one would resurrect a
+      // dead peer. Explicitly retire it for this instance too.
+      const notOpen = typeof socket.readyState === 'number' && socket.readyState !== 1
+      if (notOpen || attachment?.retired) {
+        this.retiredSockets.add(socket)
+        if (attachment?.device) droppedRestored = true
+        try { socket.close(1011, 'gone') } catch { /* already closed */ }
+        continue
+      }
       if (!attachment) {
         // Accepted but evicted before its first message: start the hello
         // clock now instead of at epoch (which sweeps it instantly).
@@ -169,6 +180,10 @@ export class Room {
       this.peers.set(socket, attachment)
     }
     if (this.peers.size > 0) this.created = true
+    if (droppedRestored && this.peers.size > 0) {
+      this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
+      void this.scheduleNextAlarm()
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -359,7 +374,7 @@ export class Room {
         return !stale && !sameClient
       })
       if (blocked) {
-        this.sendError(socket, 'device_in_use', 'This room already has this device connected. Close the other tab and try again.')
+        this.sendError(socket, 'device_in_use', 'This room already has this device connected. If no other tab is open, wait a moment for the old connection to time out.')
         this.forget(socket)
         try { socket.close(1011, 'device_in_use') } catch { /* already closed */ }
         // A re-helloing identified socket was counted in the peer tally; tell
@@ -610,8 +625,12 @@ export class Room {
   }
 
   /** Remove a socket permanently and remember it so trailing frames cannot
-   * resurrect it. */
+   * resurrect it, persisting a tombstone so hibernation cannot either. */
   private forget(socket: WebSocket): void {
+    const attachment = this.peers.get(socket)
+    if (attachment) {
+      try { socket.serializeAttachment({ ...attachment, retired: true }) } catch { /* already gone */ }
+    }
     this.peers.delete(socket)
     this.retiredSockets.add(socket)
   }
@@ -787,6 +806,7 @@ export class Room {
         // Dead socket: drop it so it can't poison future broadcasts — and
         // say so, or the survivor keeps a phantom peer forever.
         this.forget(key)
+        try { key.close(1011, 'gone') } catch { /* already closed */ }
         droppedIdentified = true
       }
     }

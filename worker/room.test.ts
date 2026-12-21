@@ -41,6 +41,34 @@ function errors(socket: ReturnType<typeof fakeSocket>): WireMessage[] {
   return socket.sent.map((raw) => JSON.parse(raw) as WireMessage).filter((message) => message.type === 'error')
 }
 
+describe('hibernation restore', () => {
+  it('drops closing and tombstoned sockets instead of resurrecting them', async () => {
+    const closing = fakeSocket() as ReturnType<typeof fakeSocket> & { readyState: number }
+    closing.readyState = 3
+    closing.deserializeAttachment = () => ({ device: 'desktop', connectedAt: 1, lastMessageAt: 1 }) as never
+    const retired = fakeSocket() as ReturnType<typeof fakeSocket> & { readyState: number }
+    retired.readyState = 1
+    retired.deserializeAttachment = () => ({ device: 'desktop', connectedAt: 1, lastMessageAt: 1, retired: true }) as never
+    const live = fakeSocket() as ReturnType<typeof fakeSocket> & { readyState: number }
+    live.readyState = 1
+    live.deserializeAttachment = () => ({ device: 'phone', connectedAt: Date.now(), lastMessageAt: Date.now() }) as never
+    const state = {
+      getWebSockets: () => [closing, retired, live],
+      acceptWebSocket: () => undefined,
+      storage: { setAlarm: async () => undefined, getAlarm: async () => null, deleteAll: async () => undefined },
+    } as unknown as DurableObjectState
+    const room = new Room(state, {} as never)
+    // The surviving phone is told its peer is gone (the closing desktop).
+    const left = live.sent.map((raw) => JSON.parse(raw) as WireMessage).filter((message) => message.type === 'peer-left')
+    expect(left).toHaveLength(1)
+    // Trailing frames on either dead socket are ignored, not resurrected.
+    await say(room, closing, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, retired, { type: 'hello', version: 1, device: 'desktop' })
+    expect(wire(closing)).not.toContain('hello')
+    expect(wire(retired)).not.toContain('hello')
+  })
+})
+
 describe('key-exchange rate limiting', () => {
   afterEach(() => {
     vi.useRealTimers()

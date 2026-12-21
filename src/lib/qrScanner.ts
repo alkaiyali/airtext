@@ -67,6 +67,7 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
   let stream: MediaStream | null = null
   let timer: number | undefined
   let finished = false
+  let opening = false
   let ticks = 0
   let decode: ((data: Uint8ClampedArray, width: number, height: number, invert: boolean) => { data: string } | null) | null = null
 
@@ -81,24 +82,32 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
     fail({ kind: 'busy', message: 'The camera preview failed.' })
   }
 
-  function onVisibilityChange(): void {
-    // Stop capturing while the tab is hidden (battery/privacy indicator);
-    // decoding already skips hidden ticks, but the camera light would stay on.
-    const hidden = document.hidden
-    stream?.getTracks().forEach((track) => { track.enabled = !hidden })
-  }
-
-  function cleanup(): void {
+  function stopStream(): void {
     if (timer !== undefined) window.clearInterval(timer)
     timer = undefined
-    document.removeEventListener('visibilitychange', onVisibilityChange)
     stream?.getTracks().forEach((track) => {
       track.removeEventListener('ended', onTrackEnded)
       track.stop()
     })
     stream = null
-    video.removeEventListener('error', onVideoError)
     if (video.srcObject) video.srcObject = null
+  }
+
+  function onVisibilityChange(): void {
+    if (cancelled || finished) return
+    if (document.hidden) {
+      // Actually release the camera while hidden: disabling tracks pauses
+      // frames but leaves the device open and the camera indicator lit.
+      stopStream()
+    } else if (!stream && !opening) {
+      openCamera()
+    }
+  }
+
+  function cleanup(): void {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    stopStream()
+    video.removeEventListener('error', onVideoError)
   }
 
   // Every failure path stops the camera first: a stream left attached to a
@@ -115,6 +124,60 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
     if (finished) return
     finished = true
     cleanup()
+  }
+
+  function openCamera(): void {
+    if (opening || finished || cancelled || stream || document.hidden) return
+    opening = true
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+      .then((mediaStream) => {
+        opening = false
+        if (cancelled || finished || document.hidden) {
+          mediaStream.getTracks().forEach((track) => track.stop())
+          return
+        }
+        stream = mediaStream
+        // A camera that dies mid-scan (unplug, permission revoked, OS kills it
+        // in background) must surface, not freeze the preview.
+        mediaStream.getTracks().forEach((track) => track.addEventListener('ended', onTrackEnded))
+        video.addEventListener('error', onVideoError)
+        video.srcObject = mediaStream
+        video.setAttribute('playsinline', 'true')
+        void video.play().then(() => {
+          if (!cancelled && !finished && stream === mediaStream) onReady?.()
+        }).catch(() => {
+          if (cancelled || finished || stream !== mediaStream) return
+          fail({ kind: 'busy', message: 'The camera preview could not start.' })
+        })
+        timer = window.setInterval(() => {
+          if (finished || !ctx || !decode || !stream || document.hidden || video.readyState < video.HAVE_ENOUGH_DATA || !video.videoWidth) return
+          try {
+            const frame = decodeFrameSize(video.videoWidth, video.videoHeight)
+            // Assigning width/height resets the canvas backing store, so only
+            // touch them when the camera resolution actually changed.
+            if (canvas.width !== frame.width || canvas.height !== frame.height) {
+              canvas.width = frame.width
+              canvas.height = frame.height
+            }
+            ctx.drawImage(video, 0, 0, frame.width, frame.height)
+            const image = ctx.getImageData(0, 0, frame.width, frame.height)
+            const found = decode(image.data, image.width, image.height, ticks++ % INVERT_EVERY_TICKS === 0)
+            if (found?.data && !finished) {
+              // Only an accepted code ends the scan: a stray QR (a poster, a
+              // product label) must not freeze the camera on a dead preview.
+              if (onDecode(found.data)) finish()
+            }
+          } catch {
+            // A throwing frame/decode/callback must not spin every tick with
+            // the camera held hostage and no error surfaced.
+            fail({ kind: 'decoder', message: 'The QR reader hit an error.' })
+          }
+        }, SCAN_INTERVAL_MS)
+      })
+      .catch((error: unknown) => {
+        opening = false
+        if (!cancelled && !finished) fail(classifyCameraError(error))
+      })
   }
 
   if (!ctx) {
@@ -138,56 +201,8 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
     return { stop: () => { cancelled = true; finish() } }
   }
 
-  navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
-    .then((mediaStream) => {
-      if (cancelled || finished) {
-        mediaStream.getTracks().forEach((track) => track.stop())
-        return
-      }
-      stream = mediaStream
-      // A camera that dies mid-scan (unplug, permission revoked, OS kills it
-      // in background) must surface, not freeze the preview.
-      mediaStream.getTracks().forEach((track) => track.addEventListener('ended', onTrackEnded))
-      document.addEventListener('visibilitychange', onVisibilityChange)
-      onVisibilityChange()
-      video.addEventListener('error', onVideoError)
-      video.srcObject = mediaStream
-      video.setAttribute('playsinline', 'true')
-      void video.play().then(() => {
-        if (!cancelled && !finished) onReady?.()
-      }).catch(() => {
-        fail({ kind: 'busy', message: 'The camera preview could not start.' })
-      })
-      timer = window.setInterval(() => {
-        // A hidden tab still fires the interval; decoding a dark screen behind
-        // other apps spends the camera's budget for nothing.
-        if (finished || !decode || document.hidden || video.readyState < video.HAVE_ENOUGH_DATA || !video.videoWidth) return
-        try {
-          const frame = decodeFrameSize(video.videoWidth, video.videoHeight)
-          // Assigning width/height resets the canvas backing store, so only
-          // touch them when the camera resolution actually changed.
-          if (canvas.width !== frame.width || canvas.height !== frame.height) {
-            canvas.width = frame.width
-            canvas.height = frame.height
-          }
-          ctx.drawImage(video, 0, 0, frame.width, frame.height)
-          const image = ctx.getImageData(0, 0, frame.width, frame.height)
-          const found = decode(image.data, image.width, image.height, ticks++ % INVERT_EVERY_TICKS === 0)
-          if (found?.data && !finished) {
-            // Only an accepted code ends the scan: a stray QR (a poster, a
-            // product label) must not freeze the camera on a dead preview.
-            if (onDecode(found.data)) finish()
-          }
-        } catch {
-          // A throwing frame/decode/callback must not spin every tick with
-          // the camera held hostage and no error surfaced.
-          fail({ kind: 'decoder', message: 'The QR reader hit an error.' })
-        }
-      }, SCAN_INTERVAL_MS)
-    })
-    .catch((error: unknown) => {
-      fail(classifyCameraError(error))
-    })
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  openCamera()
 
   return {
     stop: () => {

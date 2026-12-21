@@ -91,8 +91,10 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
       if (!isSafeImageDataUrl(dataUrl)) throw new Error('This image type cannot be shared here.')
       setImage(dataUrl)
       setMessage('')
-    } catch {
-      setMessage('This image could not be prepared to share. Try a smaller photo or a different image.')
+    } catch (error) {
+      setMessage(error instanceof Error && error.message
+        ? error.message
+        : 'This image could not be prepared to share. Try a smaller photo or a different image.')
     } finally {
       attachBusyRef.current = false
       setIsProcessingImage(false)

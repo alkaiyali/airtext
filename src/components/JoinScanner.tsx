@@ -93,6 +93,10 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
   useEffect(() => {
     if (!accepted) return
     if (status !== 'error' && status !== 'disconnected') return
+    // Forget the failed code too, or rescanning the same QR would be treated
+    // as a duplicate of the previous attempt and stop the camera without
+    // joining (same for the manual form).
+    lastJoinedRef.current = ''
     // The connection outcome is external state; resetting the camera/scan UI
     // in response is the intended sync here.
     // eslint-disable-next-line react-hooks/set-state-in-effect

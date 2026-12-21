@@ -38,6 +38,9 @@ interface SavedRoom {
   code: string
   device: DeviceKind
   ts: number
+  /** True only once a peer has actually been present in this room. Without
+   * this, a host refreshing while alone would skip the QR pairing screen. */
+  paired: boolean
 }
 
 function loadSavedRoom(): SavedRoom | null {
@@ -60,15 +63,22 @@ function loadSavedRoom(): SavedRoom | null {
       localStorage.removeItem(ROOM_KEY)
       return null
     }
-    return { ...saved, code, ts }
+    return { code, device: saved.device, ts, paired: saved.paired === true }
   } catch {
     return null
   }
 }
 
-function saveRoom(code: string, device: DeviceKind): void {
+function saveRoom(code: string, device: DeviceKind, paired = false): void {
   try {
-    localStorage.setItem(ROOM_KEY, JSON.stringify({ code, device, ts: Date.now() } satisfies SavedRoom))
+    let wasPaired = paired
+    if (!wasPaired) {
+      // Reconnecting/saving the same saved room must not erase the fact that
+      // a peer was already present earlier.
+      const previous = JSON.parse(localStorage.getItem(ROOM_KEY) ?? 'null') as Partial<SavedRoom> | null
+      if (previous && previous.code === code && previous.device === device && previous.paired === true) wasPaired = true
+    }
+    localStorage.setItem(ROOM_KEY, JSON.stringify({ code, device, ts: Date.now(), paired: wasPaired } satisfies SavedRoom))
   } catch { /* private mode */ }
 }
 
@@ -193,7 +203,7 @@ function App() {
   // a saved room (reload) is trusted to keep its workspace during reconnect,
   // while a brand-new join waits on the join screen where a wrong code is
   // visible and reversible.
-  const [peerRoom, setPeerRoom] = useState(() => (savedRoom && !initialInvite ? savedRoom.code : ''))
+  const [peerRoom, setPeerRoom] = useState(() => (savedRoom && savedRoom.paired && !initialInvite ? savedRoom.code : ''))
   const clientRef = useRef<RoomClient | null>(null)
   // A toast "View" tapped before the async history save lands: remember the
   // row to reveal as soon as history updates instead of racing a timeout.
@@ -321,6 +331,7 @@ function App() {
         if (event.status === 'connected') {
           setPeerRoom(parsed)
           setNotice('')
+          saveRoom(parsed, nextDevice, true)
         }
       } else if (event.type === 'notice') {
         setNotice(event.message)
@@ -354,7 +365,7 @@ function App() {
         if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
         armArrivalTimer(entry.id)
         // Activity keeps a saved room rejoinsble past the client-side expiry.
-        saveRoom(parsed, nextDevice)
+        saveRoom(parsed, nextDevice, true)
         try {
           const withVibrate = navigator as Navigator & { vibrate?: (pattern: number) => boolean }
           withVibrate.vibrate?.(15)
@@ -387,7 +398,7 @@ function App() {
           confirmedMatchCodeRef.current = ''
           setConfirmedMatchCode('')
         }
-        saveRoom(parsed, nextDevice)
+        saveRoom(parsed, nextDevice, true)
       } else if (event.type === 'unsecure') {
         setSecure(false)
         // Keep the displayed code for continuity, but block auto-copy while the
@@ -510,6 +521,9 @@ function App() {
     setHistoryQuery('')
     setBoundaryNonce((nonce) => nonce + 1)
     clearSavedRoom()
+    // Leaving is the documented way to hand a device over safely: wipe this
+    // browser's local history for every room (including hidden older rooms).
+    void clearHistory()
     if (window.location.search || window.location.hash) window.history.replaceState({}, '', window.location.pathname)
   }
 
@@ -554,7 +568,7 @@ function App() {
     if (roomCodeRef.current !== activeRoom || clientRef.current !== activeClient) return
     setHistory(next)
     setHistoryCleared(false)
-    if (deviceRef.current) saveRoom(activeRoom, deviceRef.current)
+    if (deviceRef.current) saveRoom(activeRoom, deviceRef.current, true)
   }
 
   async function clearAllHistory(): Promise<void> {

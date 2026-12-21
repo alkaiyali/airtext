@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getRoomIdFromCode, MAX_SEALED_LENGTH, MAX_TEXT_LENGTH } from '../types'
-import { deriveSession, exportPublicKey, generateKeyPair, makeAckMac, makeConfirm, open } from './crypto'
+import { deriveSession, exportPublicKey, generateKeyPair, makeAckMac, makeConfirm, open, seal } from './crypto'
 import { parseInvite, RoomClient, type RoomClientEvent } from './roomClient'
 
 describe('room invites', () => {
@@ -431,6 +431,25 @@ describe('secure channel', () => {
     pair.close()
   })
 
+  it('applies held clear-history and held items in arrival order on confirm', async () => {
+    const pair = linkedPair('AB12CD34')
+    pair.a.connect()
+    pair.b.connect()
+    pair.open()
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    pair.a.confirmMatch(fingerprint(pair.eventsA))
+    expect(await pair.a.sendClearHistory()).toBe(true)
+    await pair.a.sendClipboardItem('after-clear', 10, { text: 'arrived after clear', kind: 'text' })
+    // B has not confirmed yet and must hold both; give the relay/crypto a moment.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(pair.eventsB.some((event) => event.type === 'decrypted' || event.type === 'cleared')).toBe(false)
+    pair.b.confirmMatch(fingerprint(pair.eventsB))
+    await waitFor(() => pair.eventsB.some((event) => event.type === 'cleared') && pair.eventsB.some((event) => event.type === 'decrypted'), 'ordered release')
+    const types = pair.eventsB.filter((event) => event.type === 'cleared' || event.type === 'decrypted').map((event) => event.type)
+    expect(types).toEqual(['cleared', 'decrypted'])
+    pair.close()
+  })
+
   it('holds clear-history from an unconfirmed peer and applies it on confirm', async () => {
     const pair = linkedPair('AB12CD34')
     pair.a.connect()
@@ -654,7 +673,6 @@ describe('sendClipboardItem size guard', () => {
 
   it('does not ack an unseen far-behind sequence item it did not deliver', async () => {
     const { client, sent, events, session, holder } = await securedClient()
-    const { seal } = await import('./crypto')
     const deliverPeerItem = async (id: string, seq: number, text: string) => {
       const sealed = await seal(session.sendKey, JSON.stringify({ id, text, createdAt: 10, seq, kind: 'text' }), 'clipboard-item')
       holder.socket?.deliver({ type: 'clipboard-item', id, sealed, createdAt: 10, source: 'phone' })
@@ -667,6 +685,40 @@ describe('sendClipboardItem size guard', () => {
     const sentAfter = sent.slice(before).map((data) => JSON.parse(data) as { type: string; id?: string })
     expect(sentAfter.filter((message) => message.type === 'ack' && message.id === 'lagging')).toHaveLength(0)
     expect(events.filter((event) => event.type === 'decrypted')).toHaveLength(1)
+    client.close()
+  })
+
+  it('does not let a malformed huge-sequence item poison the replay window', async () => {
+    const { client, events, session, holder } = await securedClient()
+    const deliver = async (id: string, inner: Record<string, unknown>) => {
+      const sealed = await seal(session.sendKey, JSON.stringify({ id, createdAt: 10, ...inner }), 'clipboard-item')
+      holder.socket?.deliver({ type: 'clipboard-item', id, sealed, createdAt: 10, source: 'phone' })
+    }
+    await deliver('bad-image', { text: '', kind: 'image', image: 'not-an-image', seq: 900 })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(events.some((event) => event.type === 'decrypted')).toBe(false)
+    await deliver('good', { text: 'still delivers', kind: 'text', seq: 1 })
+    await waitFor(() => events.some((event) => event.type === 'decrypted'), 'good item after malformed one')
+    expect(events.filter((event) => event.type === 'decrypted')).toHaveLength(1)
+    client.close()
+  })
+
+  it('drops a different id reusing an already-delivered sequence number without acking it', async () => {
+    const { client, sent, events, session, holder } = await securedClient()
+    const deliver = async (id: string, seq: number, text: string) => {
+      const sealed = await seal(session.sendKey, JSON.stringify({ id, text, createdAt: 10, seq, kind: 'text' }), 'clipboard-item')
+      holder.socket?.deliver({ type: 'clipboard-item', id, sealed, createdAt: 10, source: 'phone' })
+    }
+    await deliver('first', 5, 'one')
+    await waitFor(() => events.some((event) => event.type === 'decrypted'), 'first delivered')
+    const before = sent.length
+    await deliver('second', 5, 'two')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(events.filter((event) => event.type === 'decrypted')).toHaveLength(1)
+    expect(sent.slice(before).some((data) => {
+      const message = JSON.parse(data) as { type: string; id?: string }
+      return message.type === 'ack' && message.id === 'second'
+    })).toBe(false)
     client.close()
   })
 
@@ -773,6 +825,20 @@ describe('relay errors', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(sockets).toHaveLength(1)
     expect(events.find((event) => event.type === 'status' && event.status === 'error')).toMatchObject({ message: expect.stringContaining('2 minutes') })
+    client.close()
+  })
+
+  it('keeps retrying after device_in_use instead of stranding a new tab on a dead socket', async () => {
+    vi.useFakeTimers()
+    const { client, events, sockets, fire } = scriptedClient()
+    fire('message', { data: JSON.stringify({ type: 'error', code: 'device_in_use', message: 'This room already has this device connected.' }) })
+    await vi.advanceTimersByTimeAsync(0)
+    fire('close')
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(sockets.length).toBeGreaterThan(1)
+    expect(events.some((event) => event.type === 'status' && event.status === 'error')).toBe(false)
+    expect(events.some((event) => event.type === 'status' && event.status === 'reconnecting')).toBe(true)
+    expect(events.some((event) => event.type === 'notice')).toBe(true)
     client.close()
   })
 })

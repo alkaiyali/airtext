@@ -66,6 +66,25 @@ function dataUrlFor(bytes: Uint8Array, type = 'image/png'): string {
   return `data:${type};base64,${Buffer.from(bytes).toString('base64')}`
 }
 
+/** JPEG with several hundred KB of APP1 metadata before SOF: the dimensions
+ * are only visible after walking past the padding. */
+function paddedJpeg(width: number, height: number): Uint8Array {
+  const segments: number[] = [0xff, 0xd8]
+  let paddingLeft = 330_000
+  while (paddingLeft > 0) {
+    const dataLength = Math.min(65_533, paddingLeft)
+    const length = dataLength + 2
+    segments.push(0xff, 0xe1, length >> 8, length & 0xff)
+    for (let i = 0; i < dataLength; i++) segments.push(0)
+    paddingLeft -= dataLength
+  }
+  segments.push(
+    0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff,
+    0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+  )
+  return new Uint8Array(segments)
+}
+
 const globals = globalThis as unknown as Record<string, unknown>
 const originalBitmap = globals.createImageBitmap
 afterEach(() => {
@@ -100,6 +119,18 @@ describe('image dimension budget', () => {
     globals.createImageBitmap = bitmap
     const bomb = dataUrlFor(pngHeader(40_000, 40_000))
     await expect(dataUrlToPngBlob(bomb)).rejects.toThrow(/too large/)
+    expect(bitmap).not.toHaveBeenCalled()
+  })
+
+  it('sees past large JPEG metadata padding on both data URLs and attachments', async () => {
+    const bitmap = vi.fn()
+    globals.createImageBitmap = bitmap
+    const padded = paddedJpeg(30_000, 30_000)
+    const url = dataUrlFor(padded, 'image/jpeg')
+    expect(imageDimensionsFromDataUrl(url)).toEqual({ width: 30_000, height: 30_000 })
+    expect(imageFitsReceiveBudget(url)).toBe(false)
+    const { downscaleToDataUrl } = await import('./image')
+    await expect(downscaleToDataUrl(new Blob([padded.buffer as ArrayBuffer], { type: 'image/jpeg' }))).rejects.toThrow(/dimensions/)
     expect(bitmap).not.toHaveBeenCalled()
   })
 })

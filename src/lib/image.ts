@@ -98,24 +98,64 @@ function exceedsSourceBudget(dims: ImageDimensions): boolean {
   return dims.width > MAX_SOURCE_EDGE || dims.height > MAX_SOURCE_EDGE || dims.width * dims.height > MAX_SOURCE_PIXELS
 }
 
-/** Sniff dimensions from a data URL's header prefix without decoding pixels. */
+function decodeBase64(binary: string): Uint8Array {
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+/** Sniff dimensions from a data URL without decoding pixels. Normal images
+ * (all outputs of this app) declare their dimensions in the first few KB;
+ * only when that prefix has no header (a JPEG padded with large EXIF/ICC
+ * metadata) is the rest of the length-bounded payload decoded and scanned. */
 export function imageDimensionsFromDataUrl(dataUrl: string): ImageDimensions | null {
   const comma = dataUrl.indexOf(',')
   if (comma < 0) return null
   const start = comma + 1
-  // ~96 KB of binary is enough for JPEG EXIF segments and the headers of the
-  // other formats; only the prefix is decoded.
-  const chars = Math.min(dataUrl.length - start, 131_072)
-  const aligned = chars - (chars % 4)
+  const payloadLength = dataUrl.length - start
+  const prefixLength = Math.min(payloadLength, 131_072)
+  const aligned = prefixLength - (prefixLength % 4)
   if (aligned <= 0) return null
   try {
-    const binary = atob(dataUrl.slice(start, start + aligned))
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-    return parseImageDimensions(bytes)
+    const prefix = parseImageDimensions(decodeBase64(atob(dataUrl.slice(start, start + aligned))))
+    if (prefix) return prefix
+    if (aligned >= payloadLength) return null
+    // Padded JPEG fallback: safe image data URLs are length-bounded by
+    // isSafeImageDataUrl, so decoding the full payload is bounded too.
+    return parseImageDimensions(decodeBase64(atob(dataUrl.slice(start))))
   } catch {
     return null
   }
+}
+
+/** Dimensions of a user-supplied blob before decoding it. PNG/GIF/WebP headers
+ * are at the start; JPEG segments are walked by header only, so a huge EXIF
+ * block before SOF cannot hide the declared dimensions. */
+async function readBlobDimensions(blob: Blob): Promise<ImageDimensions | null> {
+  const head = await readBlobHead(blob, 64)
+  const fast = parseImageDimensions(head)
+  if (fast) return fast
+  if (head.length < 4 || head[0] !== 0xff || head[1] !== 0xd8) return null
+  let offset = 2
+  while (offset + 4 <= blob.size) {
+    const header = new Uint8Array(await blob.slice(offset, offset + 9).arrayBuffer())
+    if (header.length < 4) return null
+    if (header[0] !== 0xff) { offset += 1; continue }
+    const marker = header[1]
+    if (marker === 0xff) { offset += 1; continue }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { offset += 2; continue }
+    if (marker === 0xd9 || marker === 0xda) return null
+    const length = (header[2] << 8) | header[3]
+    if (length < 2) return null
+    const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)
+    if (isSof) {
+      if (header.length < 9) return null
+      return validDimensions((header[7] << 8) | header[8], (header[5] << 8) | header[6])
+    }
+    offset += 2 + length
+  }
+  return null
 }
 
 /** True unless a data URL's header declares implausibly large pixel dimensions.
@@ -193,7 +233,7 @@ export async function downscaleToDataUrl(blob: Blob): Promise<string> {
   if (!blob.type.startsWith('image/')) throw new Error('That file is not an image. Choose a photo or screenshot instead.')
   if (blob.size > MAX_INPUT_BYTES) throw new Error('That image file is too large. Try a smaller photo or a screenshot crop.')
   // Reject absurd declared dimensions before decoding (decompression bomb).
-  const declared = parseImageDimensions(await readBlobHead(blob))
+  const declared = await readBlobDimensions(blob)
   if (declared && exceedsSourceBudget(declared)) {
     throw new Error('That image is too large in dimensions. Choose a smaller photo or a screenshot crop.')
   }
@@ -260,7 +300,7 @@ export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
   const blob = dataUrlToBlob(dataUrl)
   // Check declared dimensions BEFORE decoding: a small compressed bomb must
   // not be allowed to allocate gigabytes just to be rejected afterwards.
-  const declared = parseImageDimensions(await readBlobHead(blob))
+  const declared = await readBlobDimensions(blob)
   if (declared && (declared.width * declared.height > MAX_COPY_PIXELS || exceedsSourceBudget(declared))) {
     throw new Error('Image is too large to copy as a picture.')
   }

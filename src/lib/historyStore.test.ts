@@ -28,6 +28,20 @@ describe('clipboard history', () => {
     ])
     expect(result.map((entry) => entry.id)).toEqual(['new', 'old'])
   })
+
+  it('drops an image entry whose declared pixel dimensions are implausible', () => {
+    const bytes = new Uint8Array(24)
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+    const view = new DataView(bytes.buffer)
+    view.setUint32(16, 30_000)
+    view.setUint32(20, 30_000)
+    const bomb = `data:image/png;base64,${Buffer.from(bytes).toString('base64')}`
+    const result = normalizeHistory([
+      { id: 'bomb', text: '', createdAt: 2, source: 'other device', kind: 'image', image: bomb },
+      { id: 'ok', text: 'safe', createdAt: 1, source: 'this device' },
+    ])
+    expect(result.map((entry) => entry.id)).toEqual(['ok'])
+  })
 })
 
 describe('concurrent writes', () => {

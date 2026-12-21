@@ -42,9 +42,16 @@ const LIVENESS_TIMEOUT_MS = 150_000
 // A hung upgrade (captive portal, dead network) fires neither error nor close,
 // so without this the UI would sit on "Connecting" forever.
 const CONNECT_TIMEOUT_MS = 10_000
-// Relay error codes that mean this connection was refused, as opposed to one
-// message being rejected on a link that is otherwise fine.
-const CONNECTION_ERRORS = new Set(['device_in_use', 'room_limit', 'room_full'])
+// Relay error codes that are terminal (retrying cannot help until the
+// network's budget refills). device_in_use and room_full are transient: a dead
+// socket ages out and a busy room clears, so the client keeps retrying.
+const CONNECTION_ERRORS = new Set(['room_limit'])
+// Sender sequence numbers are bounded so a malformed/hostile inner value can
+// never poison the replay window with astronomically large numbers.
+const MAX_SEQ = 1_000_000_000
+const HANDSHAKE_RETRY_BASE_MS = 800
+const HANDSHAKE_RETRY_MAX = 10
+const HEALTHY_RESET_MS = 15_000
 // Unacknowledged items are resent after the channel re-secures (a drop can
 // lose an item in flight). Spaced just over the relay's sustained 1 item/second rate.
 const MAX_OUTBOX = 20
@@ -71,7 +78,7 @@ const PREV_SESSION_GRACE_MS = 10_000
 const MAX_PENDING_INCOMING = 20
 
 type IncomingItem = { id: string; createdAt: number; text: string; image?: string; kind?: 'text' | 'image'; seq?: number }
-type OpenedSealed = { plaintext: string; trusted: boolean; peerKey: string }
+type OpenedSealed = { plaintext: string; trusted: boolean; peerKey: string; current: boolean }
 
 function peerRoleOf(role: DeviceKind): DeviceKind {
   return role === 'desktop' ? 'phone' : 'desktop'
@@ -115,6 +122,9 @@ export class RoomClient {
   /** Socket the relay has confirmed with a reply hello. */
   private helloSocket: WebSocket | null = null
   private helloRetryTimer: number | undefined
+  private handshakeRetryTimer: number | undefined
+  private handshakeRetryAttempts = 0
+  private healthyTimer: number | undefined
   /** Last pong (or any server message) on the current socket. */
   private lastPongAt = 0
   /** Fresh nonce per socket introduction, bound into key confirmations so a
@@ -133,9 +143,9 @@ export class RoomClient {
   /** Monotonic per-sender sequence for sealed payloads (see SEQ_REORDER_WINDOW). */
   private sendSeq = 0
   private highestReceivedSeq = 0
-  /** Sequence numbers actually delivered in the current session's window, so
-   * a lagging retry is never acked without having been delivered. */
-  private readonly deliveredSeqs = new Set<number>()
+  /** Sequence numbers actually delivered in the current session's window
+   * (seq -> sealed id), so a lagging retry is never acked without delivery. */
+  private readonly deliveredSeqs = new Map<number, string>()
   private readonly ackQueue: string[] = []
   private ackTimer: number | undefined
   private lastAckAt = 0
@@ -157,13 +167,19 @@ export class RoomClient {
   /** Confirm MACs already accepted: an exact replay of a previously accepted
    * confirmation must not re-arm the channel after the peer left or rekeyed. */
   private readonly seenConfirms = new Set<string>()
+  /** Peer keys that were replaced by a newer peer key on this page session:
+   * an old key cannot be replayed back to re-install a departed peer. */
+  private readonly retiredPeerKeys = new Set<string>()
   // Relayed clipboard ids already delivered: a replayed relay message is
   // acked again (to quench sender resends) but never emitted twice.
   private readonly seenClipboardIds = new Set<string>()
   // Decrypted items from a not-yet-confirmed peer, keyed by sealed id.
-  private readonly pendingIncoming = new Map<string, { item: IncomingItem; peerKey: string }>()
+  private readonly pendingIncoming = new Map<string, { item: IncomingItem; peerKey: string; trackSeq: boolean; order: number }>()
   // Clear-history controls from a not-yet-confirmed peer, applied on confirm.
-  private readonly pendingClears = new Map<string, { id: string; peerKey: string }>()
+  private readonly pendingClears = new Map<string, { id: string; peerKey: string; order: number }>()
+  /** Arrival order shared by pending items and clears, so confirmation applies
+   * them in the order the peer sent them (clear then item keeps the item). */
+  private pendingOrder = 0
   constructor(
     private readonly code: string,
     private readonly device: DeviceKind,
@@ -266,17 +282,19 @@ export class RoomClient {
   confirmMatch(expectedFingerprint: string): boolean {
     if (!this.secure || !this.peerPublicKey || !this.session || this.session.verifyCode !== expectedFingerprint) return false
     this.confirmedPeerKey = this.peerPublicKey
-    const held = [...this.pendingIncoming.values()]
+    const heldItems = [...this.pendingIncoming.values()].map((pending) => ({ ...pending, kind: 'item' as const }))
+    const heldClears = [...this.pendingClears.values()].map((pending) => ({ ...pending, kind: 'clear' as const }))
     this.pendingIncoming.clear()
-    for (const { item, peerKey } of held) {
-      if (peerKey === this.confirmedPeerKey && !this.seenClipboardIds.has(item.id)) this.deliverItem(item)
-    }
-    const clears = [...this.pendingClears.values()]
     this.pendingClears.clear()
-    for (const clear of clears) {
-      if (clear.peerKey !== this.confirmedPeerKey || this.seenClears.has(clear.id)) continue
-      rememberSeen(this.seenClears, clear.id)
-      this.emit({ type: 'cleared' })
+    const ordered = [...heldItems, ...heldClears].sort((a, b) => a.order - b.order)
+    for (const pending of ordered) {
+      if (pending.peerKey !== this.confirmedPeerKey) continue
+      if (pending.kind === 'item') {
+        if (!this.seenClipboardIds.has(pending.item.id)) this.deliverItem(pending.item, pending.trackSeq)
+      } else if (!this.seenClears.has(pending.id)) {
+        rememberSeen(this.seenClears, pending.id)
+        this.emit({ type: 'cleared' })
+      }
     }
     return true
   }
@@ -284,7 +302,10 @@ export class RoomClient {
   private openSocket(): void {
     this.clearPing()
     this.clearHelloRetry()
+    this.clearHandshakeRetry()
+    this.clearHealthyTimer()
     this.helloRetryAttempts = 0
+    this.handshakeRetryAttempts = 0
     this.helloSocket = null
     this.repliedToPeerNonce = ''
     this.emit({ type: 'status', status: 'connecting' })
@@ -309,8 +330,9 @@ export class RoomClient {
     socket.addEventListener('open', () => {
       if (socket !== this.socket) return
       this.clearConnectTimer()
-      // Backoff resets only once the relay accepts our hello (reply hello):
-      // an accept-then-close loop must keep growing its delay.
+      // Backoff is not reset here or on the hello reply: a relay that
+      // accepts and immediately closes must keep growing its delay. It resets
+      // after the connection stays healthy (HEALTHY_RESET_MS) or goes secure.
       this.emit({ type: 'status', status: this.device === 'desktop' ? 'waiting' : 'connecting' })
       // Ping (not hello) keeps the socket fresh: the server counts any message
       // as liveness, and hello would re-broadcast peer-joined and flap status.
@@ -343,6 +365,8 @@ export class RoomClient {
       if (socket !== this.socket) return
       this.clearConnectTimer()
       this.clearPing()
+      this.clearHandshakeRetry()
+      this.clearHealthyTimer()
       // A deliberate close() (e.g. leaving the room or reconnecting with a new
       // socket) must not emit "disconnected": the UI would flash an error and
       // a "Start over" button while the new connection is still forming.
@@ -364,7 +388,9 @@ export class RoomClient {
     })
   }
 
-  /** hello first (the relay gates everything on it), then our exchange offer. */
+  /** hello first (the relay gates everything on it), then our exchange offer.
+   * Once the relay has accepted our hello, a retry sends only a fresh
+   * key-exchange offer (no repeated hello inside the relay's hello floor). */
   private async sendIntroduction(): Promise<void> {
     if (!this.keyPair || !this.ownPublicKey) {
       await this.keyGeneration
@@ -372,12 +398,14 @@ export class RoomClient {
     }
     const socket = this.socket
     if (!socket) return
-    // One introduction per socket: the open handler, the key-ready callback,
-    // and a queued peer exchange can all ask at once, and a second hello
-    // inside the relay's hello window is a (noisy) violation. Claim the
-    // socket before the confirm await; release if it closes under us.
-    if (this.introducedSocket === socket) return
-    this.introducedSocket = socket
+    // At most one hello per socket until a retry releases the claim (the
+    // relay rate-limits hello flaps). Once helloSocket is accepted, a
+    // re-introduction only needs the key-exchange offer.
+    const needsHello = this.helloSocket !== socket
+    if (needsHello) {
+      if (this.introducedSocket === socket) return
+      this.introducedSocket = socket
+    }
     // Fresh nonce per socket: confirmations bound to it cannot be replayed
     // across connections. Reuse one minted by a reply on THIS socket (a
     // reply may have raced ahead of this introduction): overwriting it would
@@ -389,8 +417,8 @@ export class RoomClient {
       this.nonceSocket = socket
     }
     const nonce = this.ownNonce
-    // On re-opens the peer may already know us: attach a confirmation so both
-    // sides converge without waiting another round trip.
+    // The confirm is advisory legacy: our peer only trusts reply
+    // confirmations (which bind both nonces), but harmless to keep attached.
     let confirm: string | undefined
     if (this.peerPublicKey && this.session) {
       try {
@@ -400,10 +428,10 @@ export class RoomClient {
       }
     }
     if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) {
-      if (this.introducedSocket === socket) this.introducedSocket = null
+      if (needsHello && this.introducedSocket === socket) this.introducedSocket = null
       return
     }
-    this.send({ type: 'hello', version: 1, device: this.device, resume: this.resumeToken })
+    if (needsHello) this.send({ type: 'hello', version: 1, device: this.device, resume: this.resumeToken })
     this.send({
       type: 'key-exchange',
       id: newId(),
@@ -427,6 +455,12 @@ export class RoomClient {
     // a valid-looking (but useless) session. Only the opposite device may be
     // our peer, and its key must differ from ours.
     if (message.publicKey === this.ownPublicKey || message.source === this.device) return
+    // A key that was replaced by a newer peer key on this page session must
+    // not be replayed back to re-install a departed peer.
+    if (this.retiredPeerKeys.has(message.publicKey)) return
+    // A reply confirmation must bind both nonces; one without a nonce has no
+    // transcript and would be replayable forever, so ignore it.
+    if (message.reply && !message.nonce) return
     // An exact replay of a confirmation we already accepted proves nothing
     // new about the peer being present now. Ignore it completely (including
     // not answering it), or a captured reply could re-arm a dead channel.
@@ -442,7 +476,7 @@ export class RoomClient {
       // socket. A non-reply introduction confirmation binds only the sender's
       // own (replayable) nonce and must never unlock the channel.
       let verified = false
-      if (message.reply && message.confirm) {
+      if (message.reply && message.confirm && message.nonce && this.ownNonce) {
         try {
           verified = await verifyConfirm(session.confirmKey, this.ownPublicKey, message.publicKey, message.confirm, this.transcriptForIncoming(message))
         } catch { /* fail closed: stay unsecure */ }
@@ -478,19 +512,30 @@ export class RoomClient {
     this.prevSession = previousConfirmed
       ? { keys: this.session!, peerKey: this.peerPublicKey!, expiresAt: Date.now() + PREV_SESSION_GRACE_MS }
       : null
+    if (this.peerPublicKey) {
+      this.retiredPeerKeys.add(this.peerPublicKey)
+      if (this.retiredPeerKeys.size > 16) {
+        const oldest = this.retiredPeerKeys.values().next().value
+        if (oldest) this.retiredPeerKeys.delete(oldest)
+      }
+    }
     this.session = session
     this.peerPublicKey = message.publicKey
     this.repliedToPeerNonce = ''
-    // A new peer key starts a new sequence space.
+    // A new peer key starts a new sequence space and discards pending work
+    // bound to the old peer (items, clears, queued acks).
     this.highestReceivedSeq = 0
     this.deliveredSeqs.clear()
+    this.pendingIncoming.clear()
+    this.pendingClears.clear()
+    this.clearAckQueue()
     this.markUnsecure()
     // Answer with our own key plus proof we derived the same secret.
     if (!(await this.sendExchangeReply(session, message.publicKey, seen, message.nonce))) return
     // Only a reply confirmation proves the peer saw our fresh nonce; accept
     // it if the peer's very first message was already a reply (our intro
     // reached it while its reply beat its own introduction to us).
-    if (message.reply && message.confirm) {
+    if (message.reply && message.confirm && message.nonce && this.ownNonce) {
       try {
         const verified = await verifyConfirm(session.confirmKey, this.ownPublicKey, message.publicKey, message.confirm, this.transcriptForIncoming(message))
         if (verified && seen === this.exchangeSeq && !this.manuallyClosed) {
@@ -546,6 +591,9 @@ export class RoomClient {
   private markSecure(): void {
     if (this.secure || !this.session) return
     this.secure = true
+    this.clearHandshakeRetry()
+    this.clearHealthyTimer()
+    this.reconnectAttempts = 0
     this.emit({ type: 'secure', fingerprint: this.session.verifyCode })
     this.queueResend()
   }
@@ -627,15 +675,16 @@ export class RoomClient {
     this.repliedToPeerNonce = ''
     // Acks queued under the old identity must not be MAC'd under the next
     // session or burn its spacing window.
-    this.ackQueue.length = 0
-    this.lastAckAt = 0
-    if (this.ackTimer !== undefined) window.clearTimeout(this.ackTimer)
-    this.ackTimer = undefined
+    this.clearAckQueue()
     this.clearHelloRetry()
+    this.clearHandshakeRetry()
+    this.clearHealthyTimer()
+    this.handshakeRetryAttempts = 0
     this.clearResend()
     this.highestReceivedSeq = 0
     this.deliveredSeqs.clear()
     this.seenConfirms.clear()
+    this.retiredPeerKeys.clear()
     this.peerPublicKey = null
     this.session = null
     this.prevSession = null
@@ -643,7 +692,42 @@ export class RoomClient {
     this.confirmedPeerKey = null
     this.pendingIncoming.clear()
     this.pendingClears.clear()
+    this.pendingOrder = 0
     this.exchangeSeq += 1
+  }
+
+  private clearAckQueue(): void {
+    this.ackQueue.length = 0
+    this.lastAckAt = 0
+    if (this.ackTimer !== undefined) window.clearTimeout(this.ackTimer)
+    this.ackTimer = undefined
+  }
+
+  private clearHealthyTimer(): void {
+    if (this.healthyTimer !== undefined) window.clearTimeout(this.healthyTimer)
+    this.healthyTimer = undefined
+  }
+
+  private clearHandshakeRetry(): void {
+    if (this.handshakeRetryTimer !== undefined) window.clearTimeout(this.handshakeRetryTimer)
+    this.handshakeRetryTimer = undefined
+  }
+
+  /** A rate-limited or lost key-exchange leaves both peers unsecure with no
+   * other trigger to re-introduce; retry with bounded backoff while the
+   * socket is accepted and the channel is still locked. */
+  private scheduleHandshakeRetry(): void {
+    if (this.handshakeRetryTimer !== undefined || this.manuallyClosed) return
+    if (this.handshakeRetryAttempts >= HANDSHAKE_RETRY_MAX) return
+    const delay = Math.min(HANDSHAKE_RETRY_BASE_MS * 2 ** Math.min(this.handshakeRetryAttempts, 3), 4_000)
+    this.handshakeRetryAttempts += 1
+    const socket = this.socket
+    this.handshakeRetryTimer = window.setTimeout(() => {
+      this.handshakeRetryTimer = undefined
+      if (this.manuallyClosed || this.socket !== socket || socket?.readyState !== WebSocket.OPEN) return
+      if (this.secure || this.helloSocket !== socket) return
+      void this.sendIntroduction()
+    }, delay)
   }
 
   private async onMessage(raw: string): Promise<void> {
@@ -670,15 +754,29 @@ export class RoomClient {
       if (message.type === 'hello') {
         this.helloSocket = this.socket
         this.helloRetryAttempts = 0
-        // The relay accepted our hello: now reset the reconnect backoff.
-        this.reconnectAttempts = 0
+        // Only reset the reconnect backoff after the connection proves
+        // healthy for a while; an accept-then-close loop must keep backing off.
+        const acceptedSocket = this.socket
+        if (this.healthyTimer === undefined) {
+          this.healthyTimer = window.setTimeout(() => {
+            this.healthyTimer = undefined
+            if (this.socket === acceptedSocket && this.helloSocket === acceptedSocket) this.reconnectAttempts = 0
+          }, HEALTHY_RESET_MS)
+        }
       }
       if (message.type === 'hello' || message.type === 'peer-joined') {
         // >= 2, not === 2: a transient third socket (stale duplicate during
         // reconnect overlap, a socket that has not said hello yet) must not
         // drop a live pair to "waiting" — nothing later would correct it.
-        if (message.peers >= 2) this.emit({ type: 'status', status: 'connected' })
-        else {
+        if (message.peers >= 2) {
+          this.emit({ type: 'status', status: 'connected' })
+          // A peer re-joining while we already have a session but the channel
+          // is still locked: offer our introduction so a dropped/rate-limited
+          // handshake cannot wedge both sides unsecure.
+          if (message.type === 'peer-joined' && !this.secure && this.session && this.peerPublicKey && this.socket?.readyState === WebSocket.OPEN) {
+            void this.sendIntroduction()
+          }
+        } else {
           // Nobody else is present: invalidate in-flight handshakes and the
           // socket nonce, so a confirmation captured while the peer was here
           // cannot complete later on this socket.
@@ -740,12 +838,14 @@ export class RoomClient {
           const text = message.code === 'rate_limited' ? 'That was a bit fast. airtext will resend it in a moment.' : message.message
           this.emit({ type: 'notice', message: text })
         }
-        // A definitive rejection (another live socket owns this device) should
-        // not be retried forever: the server keeps a cooldown anyway, and a
-        // loser that keeps reconnecting would keep re-replacing the winner.
-        // The room-creation limit is the same: retrying cannot help until the
-        // network's budget refills, and each retry would just be refused again.
-        if (message.code === 'device_in_use' || message.code === 'room_limit') this.stopRetrying()
+        // Only the room-creation limit is terminal: retrying cannot help until
+        // the network's budget refills. device_in_use and room_full recover on
+        // their own (stale sweep / peer leaving), so the normal reconnect
+        // backoff handles them without stranding the user on an error screen.
+        if (message.code === 'room_limit') this.stopRetrying()
+        // A message we sent was throttled. If our reply confirmation was the
+        // casualty, forget that we answered so the next reply is sent again.
+        if (message.code === 'rate_limited') this.repliedToPeerNonce = ''
         // Our hello was dropped (relay minimum interval) before the relay
         // registered this socket: later messages get not_ready and nothing
         // retransmits hello on this socket. Re-introduce shortly — spaced
@@ -755,6 +855,14 @@ export class RoomClient {
           this.socket && this.socket.readyState === WebSocket.OPEN && this.helloSocket !== this.socket
         ) {
           this.scheduleHelloRetry()
+        }
+        // The hello was accepted but the channel is still unsecure: the
+        // key-exchange may have been throttled. Retry it with backoff.
+        if (
+          message.code === 'rate_limited' && !this.secure &&
+          this.socket && this.socket.readyState === WebSocket.OPEN && this.helloSocket === this.socket
+        ) {
+          this.scheduleHandshakeRetry()
         }
         // A throttled item never reached the peer; retry what is unacknowledged.
         if (message.code === 'rate_limited' && this.secure && this.helloSocket === this.socket && this.resendTimer === undefined) this.queueResend()
@@ -775,13 +883,23 @@ export class RoomClient {
         const { type, id } = control as { type?: unknown; id?: unknown }
         if (type !== 'clear-history' || !isValidId(id) || this.seenClears.has(id)) return
         if (!opened.trusted) {
-          // From a peer this user has not confirmed yet: hold it and apply it
-          // when they confirm the match code, instead of silently losing it.
+          // From a peer this user has not confirmed yet: hold it (in arrival
+          // order with any held items) and apply it when they confirm the
+          // match code, instead of silently losing it.
           this.pendingClears.delete(id)
-          this.pendingClears.set(id, { id, peerKey: opened.peerKey })
+          this.pendingClears.set(id, { id, peerKey: opened.peerKey, order: ++this.pendingOrder })
           if (this.pendingClears.size > MAX_PENDING_INCOMING) this.pendingClears.delete(this.pendingClears.keys().next().value!)
           return
         }
+        // The peer cleared the history: drop anything we still have queued
+        // to send or resend, or an in-flight/retried item would resurrect in
+        // the cleared history on the next re-secure.
+        this.shareGen += 1
+        this.outbox.clear()
+        this.clearResend()
+        this.clearAckQueue()
+        this.pendingIncoming.clear()
+        this.pendingClears.clear()
         rememberSeen(this.seenClears, id)
         this.emit({ type: 'cleared' })
         return
@@ -817,32 +935,18 @@ export class RoomClient {
           return
         }
         if (typeof inner.text !== 'string' || inner.text.length > MAX_TEXT_LENGTH) return
-        // Replay guard beyond the bounded id memory: sequence numbers ride
-        // inside the sealed payload. Track which ones were actually delivered
-        // in the reorder window, so a lagging unseen item is never acked
-        // without delivery (which would mark it Delivered on the sender).
-        const seq = typeof inner.seq === 'number' && Number.isInteger(inner.seq) && inner.seq > 0 ? inner.seq : null
-        if (seq !== null) {
-          if (seq <= this.highestReceivedSeq - SEQ_REORDER_WINDOW) {
-            // Too far behind to distinguish a late first delivery from a
-            // replay: drop it without acking rather than faking a receipt.
-            return
-          }
-          if (this.deliveredSeqs.has(seq)) {
-            if (!this.outbox.has(id)) this.queueAck(id)
-            return
-          }
-          this.highestReceivedSeq = Math.max(this.highestReceivedSeq, seq)
-          const floor = this.highestReceivedSeq - SEQ_REORDER_WINDOW
-          for (const delivered of this.deliveredSeqs) {
-            if (delivered < floor) this.deliveredSeqs.delete(delivered)
-          }
-        }
         const kind = inner.kind === 'image' ? 'image' : inner.kind === 'text' ? 'text' : undefined
         const image = isSafeImageDataUrl(inner.image) ? inner.image : undefined
         // A malformed image payload with no caption has nothing to show: drop
         // it instead of emitting an empty entry that gets stored and acked.
         if (kind === 'image' && !image && inner.text.trim().length === 0) return
+        // Sequence numbers ride inside the sealed payload. Validate them
+        // before touching the replay window; an absent seq is a legacy item.
+        let seq: number | null = null
+        if (inner.seq !== undefined) {
+          if (typeof inner.seq !== 'number' || !Number.isInteger(inner.seq) || inner.seq <= 0 || inner.seq > MAX_SEQ) return
+          seq = inner.seq
+        }
         const item: IncomingItem = {
           text: inner.text,
           ...(image ? { image } : {}),
@@ -854,13 +958,15 @@ export class RoomClient {
         if (!opened.trusted) {
           // Decryptable, but this user has not confirmed the match code: hold
           // it until they do, so an unverified peer cannot write history,
-          // toasts, or the clipboard.
+          // toasts, or the clipboard. Seq accounting waits until delivery.
           this.pendingIncoming.delete(id)
-          this.pendingIncoming.set(id, { item, peerKey: opened.peerKey })
+          this.pendingIncoming.set(id, { item, peerKey: opened.peerKey, trackSeq: opened.current, order: ++this.pendingOrder })
           if (this.pendingIncoming.size > MAX_PENDING_INCOMING) this.pendingIncoming.delete(this.pendingIncoming.keys().next().value!)
           return
         }
-        this.deliverItem(item)
+        // Items opened under the previous confirmed session (rekey grace)
+        // belong to another sequence space and must not touch this window.
+        this.deliverItem(item, opened.current)
       }
       if (message.type === 'ack') {
         // Acks are authenticated with the session confirm key AND the sender's
@@ -879,9 +985,32 @@ export class RoomClient {
     }
   }
 
-  private deliverItem(item: IncomingItem): void {
+  /** Emit an accepted item. `trackSeq` is false for items authenticated under
+   * the previous confirmed session (their sequence numbers belong to the old
+   * session, and recording them in the new window would falsely drop/ack the
+   * new peer's first items). */
+  private deliverItem(item: IncomingItem, trackSeq = true): void {
+    if (trackSeq && item.seq !== undefined) {
+      if (item.seq <= this.highestReceivedSeq - SEQ_REORDER_WINDOW) {
+        // Too far behind to distinguish a lagging first delivery from a
+        // replay: drop without delivery and without faking a receipt.
+        return
+      }
+      const delivered = this.deliveredSeqs.get(item.seq)
+      if (delivered !== undefined) {
+        // Only re-ack when this exact id was delivered before; a different
+        // id reusing the sequence number is not a delivery receipt we own.
+        if (delivered === item.id && !this.outbox.has(item.id)) this.queueAck(item.id)
+        return
+      }
+      this.deliveredSeqs.set(item.seq, item.id)
+      this.highestReceivedSeq = Math.max(this.highestReceivedSeq, item.seq)
+      const floor = this.highestReceivedSeq - SEQ_REORDER_WINDOW
+      for (const seq of this.deliveredSeqs.keys()) {
+        if (seq < floor) this.deliveredSeqs.delete(seq)
+      }
+    }
     rememberSeen(this.seenClipboardIds, item.id)
-    if (item.seq !== undefined) this.deliveredSeqs.add(item.seq)
     this.emit({ type: 'decrypted', payload: item })
     // Acknowledge the authenticated id so the sender can clear its outbox.
     this.queueAck(item.id)
@@ -956,22 +1085,22 @@ export class RoomClient {
       if (plaintext !== null) {
         // Re-check after the await: a rekey may have replaced the session.
         const current = this.session === session && this.peerPublicKey === peerKey
-        if (current) return { plaintext, trusted: this.confirmedPeerKey === peerKey, peerKey }
+        if (current) return { plaintext, trusted: this.confirmedPeerKey === peerKey, peerKey, current: true }
         // The rekey landed mid-decrypt and the session we opened with is now
         // the retained previous one (stored only when it had been confirmed):
         // the plaintext is authentic under a confirmed session — trust it
         // there instead of holding it for a peer key that no longer exists.
         const prev = this.prevSession
         if (prev && prev.keys === session && Date.now() < prev.expiresAt) {
-          return { plaintext, trusted: true, peerKey: prev.peerKey }
+          return { plaintext, trusted: true, peerKey: prev.peerKey, current: false }
         }
-        return { plaintext, trusted: false, peerKey }
+        return { plaintext, trusted: false, peerKey, current: false }
       }
     }
     const prev = this.prevSession
     if (prev && Date.now() < prev.expiresAt) {
       const plaintext = await open(prev.keys.receiveKey, sealed, kind)
-      if (plaintext !== null) return { plaintext, trusted: true, peerKey: prev.peerKey }
+      if (plaintext !== null) return { plaintext, trusted: true, peerKey: prev.peerKey, current: false }
     }
     return null
   }
@@ -1061,6 +1190,7 @@ export class RoomClient {
     // otherwise be resent after the clear and resurrect on the peer.
     this.outbox.clear()
     this.clearResend()
+    this.clearAckQueue()
     return true
   }
 
@@ -1070,10 +1200,9 @@ export class RoomClient {
     this.clearReconnect()
     this.clearConnectTimer()
     this.clearResend()
-    if (this.ackTimer !== undefined) window.clearTimeout(this.ackTimer)
-    this.ackTimer = undefined
-    this.ackQueue.length = 0
     this.clearHelloRetry()
+    this.clearHandshakeRetry()
+    this.clearHealthyTimer()
     this.outbox.clear()
     this.resetCrypto()
     const stale = this.socket
@@ -1088,8 +1217,8 @@ export class RoomClient {
     if (this.manuallyClosed || this.reconnectTimer !== undefined) return
     // Exponential backoff with a cap, reconnecting indefinitely: clipboard
     // rooms are short-lived and the user may just have walked through a
-    // tunnel. device_in_use stops retries via stopRetrying(); leaving the room
-    // stops them via close().
+    // tunnel. Only the terminal room_limit stops retries via stopRetrying();
+    // leaving the room stops them via close().
     const delay = Math.min(BASE_RECONNECT_DELAY_MS * 2 ** Math.min(this.reconnectAttempts, 4), MAX_RECONNECT_DELAY_MS)
     this.reconnectAttempts += 1
     // Retryable: the workspace shows a reconnecting hint, not a terminal error.
@@ -1106,6 +1235,8 @@ export class RoomClient {
     this.clearPing()
     this.clearReconnect()
     this.clearConnectTimer()
+    this.clearHandshakeRetry()
+    this.clearHealthyTimer()
   }
 
   private clearReconnect(): void {

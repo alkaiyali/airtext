@@ -1,4 +1,5 @@
 import { isSafeImageDataUrl, MAX_TEXT_LENGTH, type ClipboardEntry } from '../types'
+import { imageFitsReceiveBudget } from './image'
 import { newId } from './ids'
 
 const DB_NAME = 'airtext'
@@ -33,7 +34,7 @@ function normalize(entries: ClipboardEntry[]): ClipboardEntry[] {
       typeof entry.id === 'string' && entry.id.length > 0 &&
       typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) &&
       (entry.kind === 'image'
-        ? isSafeImageDataUrl(entry.image) &&
+        ? isSafeImageDataUrl(entry.image) && imageFitsReceiveBudget(entry.image) &&
           (entry.text === undefined || (typeof entry.text === 'string' && entry.text.length <= MAX_TEXT_LENGTH))
         : typeof entry.text === 'string' && entry.text.trim().length > 0 && entry.text.length <= MAX_TEXT_LENGTH)
     ))
@@ -111,12 +112,12 @@ function appendOp(ops: FallbackOp[], op?: FallbackOp): FallbackOp[] {
  * failing and must be reconciled into IDB on the next healthy read. Legacy
  * plain-array snapshots are stale snapshots from older builds: ignored while
  * IDB is healthy (see the IDB tests) and still readable when IDB is missing. */
-function fallbackReadRaw(): { entries: ClipboardEntry[]; pending: boolean; ops: FallbackOp[] } {
+function fallbackReadRaw(): { entries: ClipboardEntry[]; pending: boolean; legacy: boolean; ops: FallbackOp[] } {
   try {
     const value = localStorage.getItem(FALLBACK_KEY)
-    if (!value) return { entries: [], pending: false, ops: [] }
+    if (!value) return { entries: [], pending: false, legacy: false, ops: [] }
     const parsed: unknown = JSON.parse(value)
-    if (Array.isArray(parsed)) return { entries: sane(parsed), pending: false, ops: [] }
+    if (Array.isArray(parsed)) return { entries: sane(parsed), pending: false, legacy: true, ops: [] }
     if (
       parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
       (parsed as { v?: unknown }).v === FALLBACK_VERSION &&
@@ -125,12 +126,13 @@ function fallbackReadRaw(): { entries: ClipboardEntry[]; pending: boolean; ops: 
       return {
         entries: sane((parsed as { entries: unknown[] }).entries),
         pending: true,
+        legacy: false,
         ops: saneOps((parsed as { ops?: unknown }).ops),
       }
     }
-    return { entries: [], pending: false, ops: [] }
+    return { entries: [], pending: false, legacy: false, ops: [] }
   } catch {
-    return { entries: [], pending: false, ops: [] }
+    return { entries: [], pending: false, legacy: false, ops: [] }
   }
 }
 
@@ -237,9 +239,14 @@ async function readAll(): Promise<ClipboardEntry[]> {
     // new Promise, not Promise.withResolvers: that is ES2024 and missing on
     // Safari < 17.4, where it silently forced the localStorage fallback.
     const stored = await new Promise<ClipboardEntry[]>((resolve, reject) => {
-      const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll()
+      const transaction = db.transaction(STORE_NAME, 'readonly')
+      const request = transaction.objectStore(STORE_NAME).getAll()
       request.onsuccess = () => resolve(sane(request.result))
       request.onerror = () => reject(request.error)
+      // A transaction can abort without surfacing an error on the request;
+      // without these the queue/Web Lock would hang for the rest of the session.
+      transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB read aborted.'))
+      transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB read failed.'))
     })
     // A pending fallback snapshot was written while IDB was failing (clears,
     // deletes, saves). Reconcile it into IDB before dropping it: replay the
@@ -247,7 +254,12 @@ async function readAll(): Promise<ClipboardEntry[]> {
     // entries by id (so pre-existing unknown IDB rows survive a partial
     // fallback view, while cleared/deleted ones cannot resurrect).
     const fallback = fallbackReadRaw()
-    if (!fallback.pending) return stored
+    if (!fallback.pending) {
+      // A stale legacy snapshot must not linger and resurface if IDB fails
+      // on a later load: IDB was just read successfully, so drop it now.
+      if (fallback.legacy) removeFallback()
+      return stored
+    }
     const pendingEntries = sane(fallback.entries)
     let reconciled: ClipboardEntry[] = stored
     await new Promise<void>((resolve, reject) => {

@@ -1,10 +1,11 @@
 # Mirrors SECURITY_HEADERS in worker/index.ts for responses the asset layer
-# serves directly. There is deliberately no Content-Security-Policy here: a
-# static file cannot express "this host", and a hardcoded production wss://
-# origin would break the room socket on any other host. The document routes
-# ("/" and "/index.html") run through the Worker (see run_worker_first in
-# wrangler.toml), which sets a CSP pinned to the serving host; subresources
-# are governed by the document's policy, not their own headers.
+# serves directly. Static assets and unmatched-404 documents get a strict
+# link-only fallback CSP in /* below. The app document routes ("/" and
+# "/index.html") run through the Worker (see run_worker_first in
+# wrangler.toml), which replaces it with a CSP pinned to the serving host.
+# /sw.js is the exception: a service worker enforces the CSP on its own script
+# response and needs same-origin fetch for its cache/network logic, so its
+# block detaches the fallback policy and installs a self-only one.
 #
 # _headers applies to every static response below.
 #
@@ -31,6 +32,8 @@
 # content-hashed build assets are immutable.
 /sw.js
   Cache-Control: no-cache
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'self'; connect-src 'self'
 
 /theme.js
   Cache-Control: no-cache

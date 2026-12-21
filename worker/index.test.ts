@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { contentSecurityPolicy, limiterKey } from './index'
+import { contentSecurityPolicy, effectiveRequestUrl, limiterKey } from './index'
 
 describe('limiterKey', () => {
   it('keeps IPv4 addresses as-is', () => {
@@ -30,5 +31,21 @@ describe('contentSecurityPolicy', () => {
 
   it('uses ws: for plain-HTTP local dev', () => {
     expect(contentSecurityPolicy('http://localhost:8787/')).toContain('ws://localhost:8787')
+  })
+
+  it('pins CSP to the Host header the browser actually used (wrangler dev custom-domain route)', () => {
+    const request = new Request('https://airtext.alkaiyali.com/', { headers: { Host: '127.0.0.1:8787' } })
+    expect(effectiveRequestUrl(request)).toBe('https://127.0.0.1:8787/')
+    const hostile = new Request('https://airtext.alkaiyali.com/', { headers: { Host: 'evil.example"; script-src *' } })
+    expect(effectiveRequestUrl(hostile)).toBe('https://airtext.alkaiyali.com/')
+  })
+})
+
+describe('static _headers rules', () => {
+  it('replaces the document fallback CSP on /sw.js with a self-only policy', () => {
+    // Service workers enforce CSP on their own script response; inheriting
+    // default-src 'none' blocks every fetch/cache.addAll and breaks install.
+    const headers = readFileSync('public/_headers', 'utf8')
+    expect(headers).toMatch(/\/sw\.js[\s\S]*?! Content-Security-Policy[\s\S]*?Content-Security-Policy: default-src 'self'; connect-src 'self'/)
   })
 })

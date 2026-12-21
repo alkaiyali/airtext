@@ -164,7 +164,17 @@ export function ClipboardHistory({ entries, cleared = false, onClear, onDelete, 
         {entries.length > 0 ? (
           <div className="heading-actions">
             <input className="history-search" type="search" placeholder="Search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search clipboard history" />
-            <button className={confirming ? 'clear-button is-confirming' : 'clear-button'} type="button" onClick={handleClear}>{confirming ? 'Clear both screens?' : 'Clear'}</button>
+            <button
+              className={confirming ? 'clear-button is-confirming' : 'clear-button'}
+              type="button"
+              onClick={handleClear}
+              onKeyDown={(event) => {
+                // A held Enter/Space auto-repeats click events with detail 0;
+                // preventing repeated keydowns stops them from blowing through
+                // the confirm step and wiping both screens.
+                if (confirming && event.repeat) event.preventDefault()
+              }}
+            >{confirming ? 'Clear both screens?' : 'Clear'}</button>
           </div>
         ) : null}
       </div>
