@@ -8,7 +8,6 @@ const MAX_ENTRIES_TOTAL = 200
 const FALLBACK_KEY = 'airtext-history'
 // The localStorage fallback is bounded by bytes, not just count: 200 max-size
 // images are ~93 MB of base64, far past any localStorage quota.
-const FALLBACK_META_KEY = 'airtext-history-meta'
 const FALLBACK_MAX_CHARS = 4_000_000
 // A far-future createdAt (buggy/mis-set peer clock) must not pin an entry to
 // the top of history forever.
@@ -74,8 +73,7 @@ function removeFallback(): void {
   try { localStorage.removeItem(FALLBACK_KEY) } catch { /* storage blocked */ }
 }
 
-/** Returns false when the write did not land (quota/blocked storage) so
- * callers never bump the authority meta for a snapshot that was not saved. */
+/** Returns false when the write did not land (quota/blocked storage). */
 function fallbackWrite(entries: ClipboardEntry[]): boolean {
   try {
     // Newest-first (callers sort before slicing): keep whole entries until
@@ -95,44 +93,17 @@ function fallbackWrite(entries: ClipboardEntry[]): boolean {
   }
 }
 
-// Two stores, one authority: whichever was written last wins. A failed
-// IndexedDB write falls back to localStorage and marks it newer, so a later
-// successful IDB read of the stale copy can never resurrect deleted entries
-// or lose fresh ones (and vice versa). Timestamps strictly increase.
-interface StoreMeta { fallback: number; idb: number }
+// One authority rule, deliberately simple: IndexedDB when it works,
+// localStorage when it doesn't. If an IDB operation fails mid-session we
+// latch to the fallback for the rest of the page session (in memory only),
+// so a transient failure stays coherent until reload; a reload re-tries
+// IDB. The accepted cost: entries written only to the fallback during a
+// broken-IDB session are not migrated back — losing the last entry or two
+// to a storage failure beats a meta-state machine for a clipboard toy.
+let idbBroken = false
 
-function storeMeta(): StoreMeta {
-  try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(FALLBACK_META_KEY) ?? '')
-    if (parsed && typeof parsed === 'object') {
-      const meta = parsed as Partial<StoreMeta>
-      return {
-        fallback: typeof meta.fallback === 'number' && Number.isFinite(meta.fallback) ? meta.fallback : 0,
-        idb: typeof meta.idb === 'number' && Number.isFinite(meta.idb) ? meta.idb : 0,
-      }
-    }
-  } catch { /* storage blocked or absent */ }
-  return { fallback: 0, idb: 0 }
-}
-
-function markStored(which: 'fallback' | 'idb'): boolean {
-  try {
-    const meta = storeMeta()
-    const ts = Math.max(Date.now(), meta.fallback + 1, meta.idb + 1)
-    localStorage.setItem(FALLBACK_META_KEY, JSON.stringify({ ...meta, [which]: ts }))
-    return true
-  } catch {
-    return false
-  }
-}
-
-function resetMeta(): void {
-  try { localStorage.removeItem(FALLBACK_META_KEY) } catch { /* storage blocked */ }
-}
-
-function fallbackIsNewer(): boolean {
-  const meta = storeMeta()
-  return meta.fallback > meta.idb
+function idbUsable(): boolean {
+  return !idbBroken && typeof window !== 'undefined' && 'indexedDB' in window
 }
 
 // One connection per tab, reused: opening a fresh IDBDatabase per operation
@@ -165,19 +136,18 @@ function openDatabase(): Promise<IDBDatabase> {
 }
 
 async function readAll(): Promise<ClipboardEntry[]> {
-  if (!('indexedDB' in window)) return fallbackRead()
+  if (!idbUsable()) return fallbackRead()
   try {
     const db = await openDatabase()
     // new Promise, not Promise.withResolvers: that is ES2024 and missing on
     // Safari < 17.4, where it silently forced the localStorage fallback.
-    const fromIdb = await new Promise<ClipboardEntry[]>((resolve, reject) => {
+    return await new Promise<ClipboardEntry[]>((resolve, reject) => {
       const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll()
       request.onsuccess = () => resolve(sane(request.result))
       request.onerror = () => reject(request.error)
     })
-    // A fallback write after the last successful IDB write is newer truth.
-    return fallbackIsNewer() ? fallbackRead() : fromIdb
   } catch {
+    idbBroken = true
     return fallbackRead()
   }
 }
@@ -203,17 +173,10 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
   const wanted = new Set(next.map((item) => item.id))
   // Never re-insert an entry the cap just pruned.
   const putKept = put.filter((item) => wanted.has(item.id))
-  if (!('indexedDB' in window)) {
-    if (fallbackWrite(next)) markStored('fallback')
+  if (!idbUsable()) {
+    fallbackWrite(next)
     return
   }
-  // Always try IDB first — even when the fallback is currently newer — so a
-  // transient IDB failure recovers on the next write instead of latching
-  // the user onto the small localStorage store forever. `next` was computed
-  // from the authoritative read, so a successful IDB write here is a safe
-  // migration back — migrating means putting every entry, not just the
-  // changed one, before the fallback snapshot is dropped.
-  const migrateAll = fallbackIsNewer() ? next : putKept
   try {
     const db = await openDatabase()
     await new Promise<void>((resolve, reject) => {
@@ -224,18 +187,19 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
         for (const key of keys.result) {
           if (!wanted.has(String(key))) store.delete(key)
         }
-        migrateAll.forEach((item) => store.put(item))
+        putKept.forEach((item) => store.put(item))
       }
       keys.onerror = () => reject(keys.error)
       transaction.oncomplete = () => resolve()
       transaction.onerror = () => reject(transaction.error)
       transaction.onabort = () => reject(transaction.error)
     })
-    // Only drop the fallback snapshot once the IDB marker actually landed;
-    // otherwise the meta may still point at a snapshot we just deleted.
-    if (markStored('idb')) removeFallback()
+    // IDB is the authority: drop any stale fallback snapshot so it can
+    // never be mistaken for current history in a later broken-IDB session.
+    removeFallback()
   } catch {
-    if (fallbackWrite(next)) markStored('fallback')
+    idbBroken = true
+    fallbackWrite(next)
   }
 }
 
@@ -313,9 +277,8 @@ export function deleteEntry(id: string, roomId: string): Promise<ClipboardEntry[
 /** Clears only the given room when provided; clears everything for legacy callers. */
 async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
   if (!roomId) {
-    if (!('indexedDB' in window)) {
+    if (!idbUsable()) {
       removeFallback()
-      resetMeta()
       return []
     }
     try {
@@ -327,14 +290,12 @@ async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
         transaction.onerror = () => reject(transaction.error)
         transaction.onabort = () => reject(transaction.error)
       })
-      // Only once IDB is actually empty: drop the fallback snapshot and
-      // re-point authority at IDB. Deleting them first would resurrect the
-      // IDB copy we just failed to clear (meta would say IDB is truth).
-      if (markStored('idb')) removeFallback()
+      removeFallback()
     } catch {
-      // IDB could not be cleared: the empty fallback becomes authority so
-      // reads stay empty instead of resurrecting the uncleared IDB copy.
-      if (fallbackWrite([])) markStored('fallback')
+      // IDB could not be cleared: latch to the fallback and empty it, so
+      // reads this session stay empty instead of resurrecting IDB entries.
+      idbBroken = true
+      fallbackWrite([])
     }
     return []
   }

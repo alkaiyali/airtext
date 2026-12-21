@@ -39,41 +39,38 @@ describe('history store on IndexedDB', () => {
     await saveEntry(entry('gone', 'delete me', 2000), 'ROOM0001')
     await deleteEntry('gone', 'ROOM0001')
     // A stale fallback snapshot containing the deleted entry must not win:
-    // successful IDB writes remove it, and its meta stays older.
+    // IDB is the authority while it works, regardless of fallback contents.
     storage.setItem('airtext-history', JSON.stringify([
       { id: 'gone', text: 'delete me', createdAt: 2000, source: 'this device', roomId: 'ROOM0001' },
     ]))
-    storage.setItem('airtext-history-meta', JSON.stringify({ fallback: 1, idb: 2 }))
     vi.resetModules()
     const fresh = await import('./historyStore')
     expect((await fresh.loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['keep'])
   })
 
-  it('honours a newer fallback snapshot as authoritative after an IDB failure', async () => {
+  it('ignores a stale fallback snapshot while IDB is healthy, and drops it on write', async () => {
     await saveEntry(entry('idb1', 'from idb', 1000), 'ROOM0001')
-    // Simulate: an IDB write failed, the fallback was written instead, and
-    // its meta is newer. Reads must see the fallback state.
+    // A leftover fallback snapshot from some older broken-IDB session is
+    // not authoritative: IDB wins, and the next successful write removes it.
     storage.setItem('airtext-history', JSON.stringify([
       { id: 'fb1', text: 'from fallback', createdAt: 3000, source: 'this device', roomId: 'ROOM0001' },
     ]))
-    storage.setItem('airtext-history-meta', JSON.stringify({ fallback: 9_999_999_999_999, idb: 1 }))
-    expect((await loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['fb1'])
-    // A save now lands in the fallback too and stays readable.
-    await saveEntry(entry('fb2', 'also fallback', 4000), 'ROOM0001')
-    expect((await loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['fb2', 'fb1'])
+    expect((await loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['idb1'])
+    await saveEntry(entry('idb2', 'also idb', 4000), 'ROOM0001')
+    expect((await loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['idb2', 'idb1'])
+    expect(storage.getItem('airtext-history')).toBeNull()
   })
 
-  it('survives a corrupted fallback record mixed with valid entries', async () => {
+  it('a corrupted fallback snapshot does not affect the IDB store', async () => {
     await saveEntry(entry('ok1', 'fine', 1000), 'ROOM0001')
     storage.setItem('airtext-history', JSON.stringify([
       null,
       { id: 'ok2', text: 'also fine', createdAt: 2000, source: 'this device', roomId: 'ROOM0001' },
       'garbage',
     ]))
-    storage.setItem('airtext-history-meta', JSON.stringify({ fallback: 9_999_999_999_999, idb: 1 }))
-    await expect(loadHistory('ROOM0001')).resolves.toMatchObject([{ id: 'ok2' }])
+    await expect(loadHistory('ROOM0001')).resolves.toMatchObject([{ id: 'ok1' }])
     await expect(saveEntry(entry('ok3', 'still works', 3000), 'ROOM0001')).resolves.toMatchObject([
-      { id: 'ok3' }, { id: 'ok2' },
+      { id: 'ok3' }, { id: 'ok1' },
     ])
   })
 
