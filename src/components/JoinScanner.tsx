@@ -56,6 +56,7 @@ function cameraFailureCopy(failure: QrScanFailure): string {
 export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, onConnect, onReset }: JoinScannerProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
   const [code, setCode] = useState(initialCode)
   const [codeError, setCodeError] = useState('')
   const [cameraWanted, setCameraWanted] = useState(!initialCode)
@@ -80,6 +81,29 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
   useEffect(() => {
     statusRef.current = status
   }, [status])
+
+  // Entering this screen is a view change: announce its heading.
+  useEffect(() => {
+    headingRef.current?.focus()
+  }, [])
+
+  // A scan that was accepted stopped the camera. If that join fails
+  // terminally (room full, room limit, offline error), restart the scan so
+  // the user can try another code instead of facing a dead preview.
+  useEffect(() => {
+    if (!accepted) return
+    if (status !== 'error' && status !== 'disconnected') return
+    // The connection outcome is external state; resetting the camera/scan UI
+    // in response is the intended sync here.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setAccepted(false)
+    setCameraReady(false)
+    setPendingJoin(null)
+    setShowManual(false)
+    setCameraFailure(null)
+    setCameraWanted(true)
+    setScanAttempt((attempt) => attempt + 1)
+  }, [accepted, status])
 
   // A room with only this phone in it is indistinguishable from a wrong code
   // until someone joins; after a patient wait, say so without disconnecting.
@@ -166,6 +190,8 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
     setCodeError('')
     setCameraWanted(false)
     setCameraReady(false)
+    setAccepted(false)
+    setPendingJoin(null)
     window.requestAnimationFrame(() => inputRef.current?.focus())
   }
 
@@ -210,7 +236,7 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
   return (
     <section className="screen join-shell" aria-labelledby="join-title">
       <ConnectionStatus status={status} device="phone" onRetry={onRetry} onReset={onReset} />
-      <h1 id="join-title">{manualMode ? 'Enter the code from your computer' : 'Scan the code on your computer'}</h1>
+      <h1 id="join-title" ref={headingRef} tabIndex={-1}>{manualMode ? 'Enter the code from your computer' : 'Scan the code on your computer'}</h1>
       <p className="lede">Your phone joins the room your computer is hosting. Nothing is saved to an account.</p>
       {showPeerHint ? (
         <p className="join-hint" role="status">

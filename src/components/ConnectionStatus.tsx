@@ -13,6 +13,7 @@ const labels: Record<RoomStatus, string> = {
   // been picked yet.
   idle: 'Ready to pair',
   connecting: 'Connecting',
+  reconnecting: 'Reconnecting',
   waiting: 'Waiting for phone',
   connected: 'Connected',
   disconnected: 'Disconnected',
@@ -33,7 +34,7 @@ export function ConnectionStatus({ status, device, onReset, onRetry }: Connectio
       {/* The live region wraps the label only: retry buttons inside it would be
           read out as part of every status announcement. */}
       <span role="status" aria-live="polite">{statusLabel(status, device)}</span>
-      {(status === 'disconnected' || status === 'error') && onRetry ? (
+      {(status === 'disconnected' || status === 'reconnecting' || status === 'error') && onRetry ? (
         <button className="text-button" type="button" onClick={onRetry}>Retry</button>
       ) : null}
       {(status === 'disconnected' || status === 'error') && onReset ? (

@@ -11,7 +11,9 @@ export type ClientMessage =
   | { type: 'ping'; timestamp: number }
 
 export type ServerMessage =
-  | { type: 'hello'; version: 1; peers: number }
+  // `reply: true` marks the hello response to the client's own hello (the
+  // greeting sent at upgrade time has no flag and is not an acceptance).
+  | { type: 'hello'; version: 1; peers: number; reply?: true }
   | { type: 'peer-joined'; peers: number }
   | { type: 'peer-left'; peers: number }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number; source: DeviceKind }

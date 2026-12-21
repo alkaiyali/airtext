@@ -28,13 +28,17 @@ export class Limiter {
     if (url.pathname !== '/consume') return new Response('Not found', { status: 404 })
     if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 })
 
-    let body: { ip?: string }
+    let body: unknown
     try {
-      body = (await request.json()) as { ip?: string }
+      body = await request.json()
     } catch {
       return new Response('Invalid body', { status: 400 })
     }
-    const ip = typeof body.ip === 'string' && body.ip.length > 0 && body.ip.length <= 64 && IP_RE.test(body.ip) ? body.ip : ''
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return new Response('Invalid body', { status: 400 })
+    }
+    const candidate = (body as { ip?: unknown }).ip
+    const ip = typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 64 && IP_RE.test(candidate) ? candidate : ''
     if (!ip) return new Response('Missing ip', { status: 400 })
 
     // Atomic check-and-consume: one call per room creation, so parallel
@@ -57,7 +61,28 @@ export class Limiter {
   }
 
   async alarm(): Promise<void> {
-    await this.state.storage.deleteAll()
+    const now = Date.now()
+    const stored = await this.state.storage.list<Partial<Bucket>>()
+    const dueKeys: string[] = []
+    let nextAt: number | null = null
+    for (const [key, bucket] of stored) {
+      const tokens = refillTokens(bucket, now)
+      if (tokens >= ROOM_BURST) {
+        dueKeys.push(key)
+      } else {
+        const remaining = Math.ceil((ROOM_BURST - tokens) * ROOM_REFILL_MS)
+        const at = now + Math.max(1_000, remaining)
+        if (nextAt === null || at < nextAt) nextAt = at
+      }
+    }
+    // Only erase records that are actually full again: a late alarm firing
+    // after a fresh consume must not hand the network a brand-new burst.
+    if (dueKeys.length > 0) await this.state.storage.delete(dueKeys)
+    if (nextAt !== null) {
+      try {
+        await this.state.storage.setAlarm(nextAt)
+      } catch { /* alarms unavailable in tests */ }
+    }
   }
 }
 

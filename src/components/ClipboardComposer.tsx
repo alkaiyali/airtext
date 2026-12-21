@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { blobToDataUrl } from '../lib/clipboard'
-import { downscaleToDataUrl, needsImageDownscale } from '../lib/image'
+import { downscaleToDataUrl } from '../lib/image'
 import { ArrowUpRightIcon } from './icons'
 import { isSafeImageDataUrl, MAX_SEALED_LENGTH, MAX_TEXT_LENGTH } from '../types'
 
@@ -85,14 +84,10 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     attachBusyRef.current = true
     setIsProcessingImage(true)
     try {
-      // Downscale camera photos so they fit the room budget, and re-encode
-      // every type the other device would reject verbatim (SVG, HEIC, AVIF…):
-      // sending those as-is delivers nothing while looking sent. When the
-      // pipeline cannot prepare the image, say so — never fall back to the
-      // original blob, which the peer drops or the seal rejects.
-      const dataUrl = needsImageDownscale(blob)
-        ? await downscaleToDataUrl(blob)
-        : await blobToDataUrl(blob)
+      // Always re-encode through the downscale pipeline: it bounds pixel
+      // dimensions before decode, strips EXIF/GPS metadata from photos, makes
+      // every output a type the peer accepts, and keeps it under 350 KB.
+      const dataUrl = await downscaleToDataUrl(blob)
       if (!isSafeImageDataUrl(dataUrl)) throw new Error('This image type cannot be shared here.')
       setImage(dataUrl)
       setMessage('')
@@ -252,12 +247,28 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Could not share this item.')
+      // The focused Share button unmounts/blurs while disabled; put focus
+      // back so keyboard users do not restart tab order from the top.
+      if (hadSubmitFocus) {
+        window.requestAnimationFrame(() => {
+          const button = submitRef.current
+          if (button && !button.disabled) button.focus()
+          else textareaRef.current?.focus()
+        })
+      }
     } finally {
       setIsSending(false)
     }
   }
 
+  function hasFiles(event: React.DragEvent<HTMLFormElement>): boolean {
+    return Array.from(event.dataTransfer?.types ?? []).includes('Files')
+  }
+
   function handleDrop(event: React.DragEvent<HTMLFormElement>): void {
+    // Files are handled here (and must not navigate); text/link drops fall
+    // through to the browser's native insertion into the textarea.
+    if (!hasFiles(event)) return
     event.preventDefault()
     const file = event.dataTransfer.files?.[0]
     if (file) void attachBlob(file)
@@ -268,7 +279,7 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
   const hint = message || notice || (canShare ? 'Text up to 100,000 characters, or an image (compressed to fit 350 KB).' : blockedMessage || 'Setting up the secure channel…')
 
   return (
-    <form className="composer-wrap" onSubmit={submit} onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
+    <form className="composer-wrap" onSubmit={submit} onDragOver={(event) => { if (hasFiles(event)) event.preventDefault() }} onDrop={handleDrop}>
       <div className="composer">
         <label className="sr-only" htmlFor="clipboard-text">Share to the other device</label>
         <textarea ref={textareaRef} id="clipboard-text" value={text} onChange={(event) => setText(event.target.value)} onInput={(event) => syncTextFromDom(event.currentTarget)} onBlur={(event) => syncTextFromDom(event.currentTarget)} onPaste={handlePaste} placeholder="Paste a link, note, or code…" rows={4} maxLength={MAX_TEXT_LENGTH} aria-describedby="composer-hint" />

@@ -9,6 +9,9 @@ interface Attachment {
   device: DeviceKind | null
   /** Per-session secret from hello: lets a client replace its own live socket. */
   resume?: string
+  /** Normalized network key from the Worker (never client-supplied): keys the
+   * anti-churn device bucket without trusting the rotatable resume token. */
+  networkKey?: string
   connectedAt: number
   lastMessageAt: number
   lastContentAt: number
@@ -81,6 +84,13 @@ const MAX_VIOLATIONS = 10
 // Recently relayed clipboard ids, so a retry after a lost ack is recognised
 // and re-forwarded; the receiving client dedupes by the sealed id and re-acks.
 const MAX_SEEN_IDS = 200
+// Joins/reconnects stay free of the creation meter, but a code-holder
+// churning upgrades would still burn DO invocations and storage alarms.
+const JOIN_BURST = 20
+const JOIN_REFILL_PER_SECOND = 1
+// Bound the per-network maps so attacker-chosen networks cannot grow them forever.
+const MAX_NETWORK_BUCKETS = 64
+const NETWORK_BUCKET_IDLE_MS = 60_000
 
 function blankAttachment(now = Date.now()): Attachment {
   return {
@@ -124,7 +134,11 @@ export function roomLimitMessage(retryAfterSeconds: number): string {
 
 export class Room {
   private readonly peers = new Map<WebSocket, Attachment>()
+  private readonly joinBuckets = new Map<string, { tokens: number; last: number }>()
   private readonly deviceBuckets = new Map<string, DeviceBucket>()
+  /** Sockets removed by us (replaced, shed, swept, dead). Frames already in
+   * flight on a closing socket must never resurrect a peer entry. */
+  private readonly retiredSockets = new WeakSet<WebSocket>()
   // Memory-only dedupe: persisting this set cost a storage write per
   // clipboard item (the tightest free-tier meter) to save one wasted decrypt
   // + re-ack after an eviction — the receiver dedupes by sealed id anyway.
@@ -137,6 +151,9 @@ export class Room {
     // Restore peer state after hibernation so connections survive the DO
     // being evicted from memory (WebSocket Hibernation API).
     for (const socket of this.state.getWebSockets()) {
+      // getWebSockets() can include sockets that are already closing (closed
+      // by us before eviction): restoring one would resurrect a dead peer.
+      if (typeof socket.readyState === 'number' && socket.readyState !== 1) continue
       const attachment = socket.deserializeAttachment() as Attachment | null
       if (!attachment) {
         // Accepted but evicted before its first message: start the hello
@@ -162,11 +179,15 @@ export class Room {
     if (!isOriginAllowed(request.headers.get('Origin'), request.url)) {
       return new Response('Origin rejected', { status: 403 })
     }
+    const limitKey = request.headers.get(LIMIT_KEY_HEADER) ?? ''
+    if (!this.allowJoin(limitKey)) {
+      return refuse(4429, 'rate_limited', 'Too many connection attempts. Wait a moment and try again.')
+    }
     if (this.peers.size >= MAX_SOCKETS && !this.evictStaleHelloLess()) {
       // Transient during reconnect overlap: the client shows this and retries.
       return refuse(1013, 'room_full', 'This room is busy. Close any other airtext tabs and try again.')
     }
-    const retryAfter = await this.admit(request.headers.get(LIMIT_KEY_HEADER) ?? '')
+    const retryAfter = await this.admit(limitKey)
     if (retryAfter > 0) return refuse(4429, 'room_limit', roomLimitMessage(retryAfter))
     // admit() may await the Limiter (an outbound fetch opens the input gate),
     // so parallel upgrades can interleave here: check the cap again.
@@ -185,18 +206,23 @@ export class Room {
     // hello handler corrects the count once the client identifies itself.
     const peerCount = this.identifiedPeerCount()
     const attachment = blankAttachment()
+    attachment.networkKey = limitKey.slice(0, 80)
     this.peers.set(server, attachment)
     // Persist immediately: an eviction before the first message must not
     // resurrect this socket with epoch timestamps (instantly "stale").
     this.persist(server, attachment)
-    await this.scheduleAlarm(HELLO_TIMEOUT_MS)
+    // An upgrade's hello-timeout alarm must not postpone an alarm already due
+    // sooner (stale sweep / idle reap).
+    await this.scheduleAlarm(HELLO_TIMEOUT_MS, true)
 
     try {
+      // Greeting only: the reply:true answer to the client's own hello is
+      // what confirms the socket (and resets its reconnect backoff).
       server.send(encode({ type: 'hello', version: 1, peers: peerCount }))
     } catch {
       // Client vanished mid-upgrade: free the slot instead of leaving a
       // phantom peer until the hello sweep.
-      this.peers.delete(server)
+      this.forget(server)
       try { server.close(1011, 'gone') } catch { /* already closed */ }
       // Re-point the just-scheduled hello alarm at room reaping: with no
       // peers left it must not fire in 10s and wipe the creation marker.
@@ -259,7 +285,11 @@ export class Room {
   async webSocketMessage(socket: WebSocket, raw: string | ArrayBuffer): Promise<void> {
     let attachment = this.peers.get(socket)
     if (!attachment) {
-      attachment = blankAttachment(0)
+      // A frame already in flight on a socket we closed/replaced/shed must
+      // not resurrect it as a peer. (Sockets created outside fetch(), e.g.
+      // direct unit-test injection, still get a fresh timestamped slot.)
+      if (this.retiredSockets.has(socket)) return
+      attachment = blankAttachment()
       this.peers.set(socket, attachment)
     }
     const now = Date.now()
@@ -330,7 +360,7 @@ export class Room {
       })
       if (blocked) {
         this.sendError(socket, 'device_in_use', 'This room already has this device connected. Close the other tab and try again.')
-        this.peers.delete(socket)
+        this.forget(socket)
         try { socket.close(1011, 'device_in_use') } catch { /* already closed */ }
         // A re-helloing identified socket was counted in the peer tally; tell
         // the survivor the corrected count instead of going silent, since its
@@ -340,13 +370,15 @@ export class Room {
         return
       }
       for (const [other] of sameDevice) {
-        this.peers.delete(other)
+        this.forget(other)
         try { other.close(1011, 'replaced') } catch { /* already closed */ }
       }
       attachment.device = message.device
       attachment.resume = message.resume
       this.persist(socket, attachment)
-      if (!this.safeSend(socket, encode({ type: 'hello', version: 1, peers: this.identifiedPeerCount() }))) return
+      // reply:true marks this as acceptance of the client's hello (the
+      // upgrade-time greeting has no flag).
+      if (!this.safeSend(socket, encode({ type: 'hello', version: 1, peers: this.identifiedPeerCount(), reply: true }))) return
       // Re-hellos from the same socket (e.g. after a DO restart re-register)
       // must not flap the peer: only announce genuinely new joins.
       if (shouldAnnounceJoin(previousDevice, message.device)) {
@@ -470,12 +502,12 @@ export class Room {
     // and announcing it again would make the other peer flip back to "waiting"
     // on every reconnect.
     const attachment = this.peers.get(socket)
-    const wasPresent = this.peers.delete(socket)
-    if (!wasPresent) return
+    if (!attachment) return
+    this.forget(socket)
     // Only identified devices were ever counted, so only their departure is
     // news. Announcing a hello-less socket's close would re-send the current
     // count as a "left" the survivors never needed.
-    if (attachment?.device) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
+    if (attachment.device) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
     await this.scheduleNextAlarm()
   }
 
@@ -493,13 +525,13 @@ export class Room {
       if (!attachment.device && now - attachment.connectedAt > HELLO_TIMEOUT_MS) {
         // No peer-left announcement: a hello-less socket was never counted
         // in identifiedPeerCount, so survivors' tallies stay correct.
-        this.peers.delete(socket)
+        this.forget(socket)
         try { socket.close(1011, 'hello_timeout') } catch { /* already closed */ }
       } else if (attachment.device && now - (attachment.lastMessageAt || attachment.connectedAt) > STALE_SOCKET_MS) {
         // Identified but silent past the stale horizon (crashed tab, dead
         // laptop, half-open connection the client has not noticed yet):
         // reap it so the slot and the peer tally cannot wedge forever.
-        this.peers.delete(socket)
+        this.forget(socket)
         droppedIdentified = true
         try { socket.close(1011, 'stale') } catch { /* already closed */ }
       }
@@ -523,6 +555,7 @@ export class Room {
       this.creation = null
       this.seenClipboardIds.clear()
       this.deviceBuckets.clear()
+      this.joinBuckets.clear()
       await this.state.storage.deleteAll()
       return
     }
@@ -571,20 +604,65 @@ export class Room {
       }
     }
     if (!oldestSocket) return false
-    this.peers.delete(oldestSocket)
+    this.forget(oldestSocket)
     try { oldestSocket.close(1011, 'hello_timeout') } catch { /* already closed */ }
     return true
   }
 
-  /** Buckets are keyed by device AND resume token: the token is the same
-   * client's across reconnects/reloads, so churn still cannot reset the
-   * budget — but a code-holder hello-ing as the victim's kind (no token, or
-   * a different one) gets a bucket of their own and cannot poison the
-   * victim's. */
+  /** Remove a socket permanently and remember it so trailing frames cannot
+   * resurrect it. */
+  private forget(socket: WebSocket): void {
+    this.peers.delete(socket)
+    this.retiredSockets.add(socket)
+  }
+
+  /** Per-network join/reconnect token bucket. Burst 20, then 1/s: normal
+   * reconnects (bounded backoff) never hit it; rapid upgrade churn does. */
+  private allowJoin(networkKey: string): boolean {
+    const now = Date.now()
+    const key = networkKey.slice(0, 80) || 'unknown'
+    let bucket = this.joinBuckets.get(key)
+    if (!bucket) {
+      if (this.joinBuckets.size >= MAX_NETWORK_BUCKETS) this.pruneJoinBuckets(now)
+      bucket = { tokens: JOIN_BURST, last: now }
+      this.joinBuckets.set(key, bucket)
+    }
+    const tokens = Math.min(JOIN_BURST, bucket.tokens + ((now - bucket.last) / 1000) * JOIN_REFILL_PER_SECOND)
+    if (tokens < 1) {
+      bucket.tokens = tokens
+      bucket.last = now
+      return false
+    }
+    bucket.tokens = tokens - 1
+    bucket.last = now
+    return true
+  }
+
+  private pruneJoinBuckets(now: number): void {
+    for (const [key, bucket] of this.joinBuckets) {
+      if (now - bucket.last > NETWORK_BUCKET_IDLE_MS) this.joinBuckets.delete(key)
+    }
+    while (this.joinBuckets.size >= MAX_NETWORK_BUCKETS) {
+      let oldestKey: string | null = null
+      let oldestAt = Infinity
+      for (const [key, bucket] of this.joinBuckets) {
+        if (bucket.last < oldestAt) { oldestAt = bucket.last; oldestKey = key }
+      }
+      if (oldestKey === null) break
+      this.joinBuckets.delete(oldestKey)
+    }
+  }
+
+  /** Buckets are keyed by device AND the Worker-supplied network key. Never by
+   * the client-chosen resume token: that string is rotatable, so keying on it
+   * let a code-holder reset its burst and grow the map without bound. The
+   * network key also keeps a code-holder on another network from poisoning
+   * the real device's budget. */
   private bucketFor(attachment: Attachment, now: number): DeviceBucket {
-    const key = `${attachment.device ?? 'unknown'}:${attachment.resume ?? ''}`
+    const key = `${attachment.device ?? 'unknown'}:${attachment.networkKey ?? ''}`
     let bucket = this.deviceBuckets.get(key)
     if (!bucket) {
+      if (this.deviceBuckets.size >= MAX_NETWORK_BUCKETS) this.pruneDeviceBuckets(now)
       bucket = {
         contentTokens: CONTENT_BURST,
         lastContentAt: 0,
@@ -615,6 +693,23 @@ export class Room {
     return bucket
   }
 
+  private pruneDeviceBuckets(now: number): void {
+    const lastActivity = (bucket: DeviceBucket) => Math.max(bucket.lastContentAt, bucket.lastKeyExchangeAt, bucket.lastViolationAt)
+    for (const [key, bucket] of this.deviceBuckets) {
+      if (now - lastActivity(bucket) > NETWORK_BUCKET_IDLE_MS) this.deviceBuckets.delete(key)
+    }
+    while (this.deviceBuckets.size >= MAX_NETWORK_BUCKETS) {
+      let oldestKey: string | null = null
+      let oldestAt = Infinity
+      for (const [key, bucket] of this.deviceBuckets) {
+        const at = lastActivity(bucket)
+        if (at < oldestAt) { oldestAt = at; oldestKey = key }
+      }
+      if (oldestKey === null) break
+      this.deviceBuckets.delete(oldestKey)
+    }
+  }
+
   /** Send on a socket that must not throw into the handler: a dead socket is
    * dropped (and its departure announced) instead of propagating. */
   private safeSend(socket: WebSocket, data: string): boolean {
@@ -624,7 +719,7 @@ export class Room {
     } catch {
       const attachment = this.peers.get(socket)
       if (attachment) {
-        this.peers.delete(socket)
+        this.forget(socket)
         try { socket.close(1011, 'gone') } catch { /* already closed */ }
         if (attachment.device) this.broadcast({ type: 'peer-left', peers: this.identifiedPeerCount() })
         void this.scheduleNextAlarm()
@@ -658,7 +753,7 @@ export class Room {
     }
     if (attachment.violations >= MAX_VIOLATIONS || bucketViolations >= MAX_VIOLATIONS) {
       const wasIdentified = attachment.device !== null
-      this.peers.delete(socket)
+      this.forget(socket)
       try { socket.close(1011, 'abuse') } catch { /* already closed */ }
       // The socket is already out of the map, so its close event will not
       // announce the departure; the survivor must hear the corrected count.
@@ -691,7 +786,7 @@ export class Room {
       } catch {
         // Dead socket: drop it so it can't poison future broadcasts — and
         // say so, or the survivor keeps a phantom peer forever.
-        this.peers.delete(key)
+        this.forget(key)
         droppedIdentified = true
       }
     }
@@ -707,9 +802,18 @@ export class Room {
     } catch { /* socket already gone */ }
   }
 
-  private async scheduleAlarm(inMs: number): Promise<void> {
+  private async scheduleAlarm(inMs: number, onlyEarlier = false): Promise<void> {
     try {
-      await this.state.storage.setAlarm(Date.now() + inMs)
+      const desired = Date.now() + inMs
+      // For upgrades: never postpone an alarm that is already due sooner.
+      // Full rescheduling (scheduleNextAlarm / idle TTL) intentionally
+      // replaces the previous alarm, e.g. pushing the stale horizon out as
+      // pings arrive or moving to the 30-minute TTL once the room empties.
+      if (onlyEarlier && typeof this.state.storage.getAlarm === 'function') {
+        const existing = await this.state.storage.getAlarm()
+        if (existing !== null && existing <= desired) return
+      }
+      await this.state.storage.setAlarm(desired)
     } catch { /* alarms unavailable in tests */ }
   }
 }

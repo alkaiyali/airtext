@@ -53,8 +53,8 @@ describe.skipIf(!SMOKE_URL)('live smoke against wrangler dev', () => {
       b.connect()
       await waitFor(() => fingerprint(eventsA) !== '' && fingerprint(eventsB) !== '', 'secure channel')
       expect(fingerprint(eventsA)).toBe(fingerprint(eventsB))
-      a.confirmMatch()
-      b.confirmMatch()
+      expect(a.confirmMatch(fingerprint(eventsA))).toBe(true)
+      expect(b.confirmMatch(fingerprint(eventsB))).toBe(true)
 
       await a.sendClipboardItem('smoke-text-1', Date.now(), { text: 'smoke hello', kind: 'text' })
       await waitFor(() => eventsB.some((event) => event.type === 'decrypted'), 'text delivery')

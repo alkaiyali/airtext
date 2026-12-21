@@ -280,7 +280,9 @@ describe('peer tally', () => {
     // A socket that connected but never identified (second tab mid-open,
     // crashed tab, code holder probing): registered, but not a peer.
     await say(room, stranger, { type: 'ping', timestamp: 1_000_000 })
-    vi.advanceTimersByTime(2_000)
+    // Past the 10s hello timeout: real sockets get a current connectedAt, not
+    // the epoch sentinel, so only then does the alarm sweep the stranger.
+    vi.advanceTimersByTime(11_000)
     await say(room, phoneNew, { type: 'hello', version: 1, device: 'phone', resume: 'p' })
 
     expect(messages(phoneNew).find((m) => m.type === 'hello')?.peers).toBe(2)
@@ -396,6 +398,48 @@ describe('anti-abuse', () => {
       await room.webSocketMessage(phone as unknown as WebSocket, '{oops')
     }
     expect(phone.closedWith).toBe('abuse')
+  })
+
+  it('ignores trailing frames from a socket that was already retired', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phone = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone' })
+    for (let i = 0; i < 10; i += 1) await room.webSocketMessage(phone as unknown as WebSocket, '{oops')
+    expect(phone.closedWith).toBe('abuse')
+    const joinedBefore = wire(desktop).filter((type) => type === 'peer-joined').length
+    const itemsBefore = wire(desktop).filter((type) => type === 'clipboard-item').length
+    vi.advanceTimersByTime(2_000)
+    // A frame pipelined behind the shed close must not resurrect a zombie peer.
+    await say(room, phone, { type: 'hello', version: 1, device: 'phone', resume: 'zombie' })
+    await say(room, phone, { type: 'clipboard-item', id: 'zombie-item', sealed: 'a.b', createdAt: 1_000_000 })
+    expect(wire(desktop).filter((type) => type === 'clipboard-item')).toHaveLength(itemsBefore)
+    expect(wire(desktop).filter((type) => type === 'peer-joined')).toHaveLength(joinedBefore)
+  })
+
+  it('keeps the per-device content budget across a reconnect with a new resume token', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const room = new Room(fakeState(), {} as never)
+    const desktop = fakeSocket()
+    const phone1 = fakeSocket()
+    const phone2 = fakeSocket()
+    await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
+    await say(room, phone1, { type: 'hello', version: 1, device: 'phone', resume: 'r1' })
+    for (let i = 0; i < 3; i += 1) {
+      await say(room, phone1, { type: 'clipboard-item', id: `c${i}`, sealed: 'a.b', createdAt: 1_000_000 })
+    }
+    expect(wire(desktop).filter((type) => type === 'clipboard-item')).toHaveLength(3)
+    await room.webSocketClose(phone1 as unknown as WebSocket)
+    // New connection, new client-chosen resume token: the device bucket must
+    // still be exhausted (burst 3, refill 1/s) so reconnect cannot reset it.
+    await say(room, phone2, { type: 'hello', version: 1, device: 'phone', resume: 'r2' })
+    await say(room, phone2, { type: 'clipboard-item', id: 'c4', sealed: 'a.b', createdAt: 1_000_000 })
+    expect(wire(desktop).filter((type) => type === 'clipboard-item')).toHaveLength(3)
+    expect(errors(phone2).some((message) => message.code === 'rate_limited')).toBe(true)
   })
 })
 

@@ -8,6 +8,7 @@ import { ArrowLeftIcon, CheckIcon, LockIcon, MoonIcon, SunIcon } from './compone
 import { createEntry, loadHistory, saveEntry, clearHistory, deleteEntry } from './lib/historyStore'
 import { preferredDevice } from './lib/device'
 import { copyEntry } from './lib/clipboard'
+import { imageFitsReceiveBudget } from './lib/image'
 import { RoomClient, parseInvite } from './lib/roomClient'
 import { newId } from './lib/ids'
 import type { ClipboardEntry, DeviceKind, RoomStatus } from './types'
@@ -110,6 +111,16 @@ function documentTitle(showWorkspace: boolean, device: DeviceKind | null, status
   return BASE_TITLE
 }
 
+/** Scroll to and focus a history row; false when the row is not in the DOM yet. */
+function revealHistoryRow(id: string): boolean {
+  const element = document.getElementById(`history-${id}`)
+  if (!element) return false
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  element.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
+  element.focus({ preventScroll: true })
+  return true
+}
+
 /** A failed lazy pairing-screen chunk (stale tab after a deploy, offline
  * first visit) throws through Suspense — without a boundary it blanks the
  * whole app. Offer reload / start-over instead. Keyed by device in App so
@@ -184,6 +195,9 @@ function App() {
   // visible and reversible.
   const [peerRoom, setPeerRoom] = useState(() => (savedRoom && !initialInvite ? savedRoom.code : ''))
   const clientRef = useRef<RoomClient | null>(null)
+  // A toast "View" tapped before the async history save lands: remember the
+  // row to reveal as soon as history updates instead of racing a timeout.
+  const pendingViewRef = useRef('')
   const workspaceHeadingRef = useRef<HTMLHeadingElement>(null)
   // Refs mirror state for the connect() idempotency check: without them the
   // callback closes over a stale render and rebuilds the socket on every
@@ -241,9 +255,16 @@ function App() {
     // Unhook interaction state with the toast: a stale hold would reschedule
     // every future arrival's timer forever.
     arrivalHoldRef.current = false
+    pendingViewRef.current = ''
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
+  }
+
+  /** True while keyboard focus sits inside the arrival toast. */
+  function focusIsInToast(): boolean {
+    const active = document.activeElement
+    return active instanceof HTMLElement && active.closest('.arrival-toast') !== null
   }
 
   function holdArrival(): void {
@@ -285,6 +306,7 @@ function App() {
     // A new room never inherits the previous room's arrival toast or unread.
     if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
     arrivalTimerRef.current = undefined
+    pendingViewRef.current = ''
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
@@ -296,13 +318,18 @@ function App() {
       if (event.type === 'status') {
         setStatus(event.status)
         setStatusMessage(event.message ?? '')
-        if (event.status === 'connected') setPeerRoom(parsed)
+        if (event.status === 'connected') {
+          setPeerRoom(parsed)
+          setNotice('')
+        }
       } else if (event.type === 'notice') {
         setNotice(event.message)
       } else if (event.type === 'decrypted') {
         const payload = event.payload
         if (!payload || typeof payload.text !== 'string') return
-        const image = payload.kind === 'image' && isSafeImageDataUrl(payload.image) ? payload.image : undefined
+        const image = payload.kind === 'image' && isSafeImageDataUrl(payload.image) && imageFitsReceiveBudget(payload.image)
+          ? payload.image
+          : undefined
         if (payload.kind === 'image' && !image && !payload.text) return
         const entry: ClipboardEntry = {
           id: typeof payload.id === 'string' ? payload.id : newId(),
@@ -342,7 +369,11 @@ function App() {
           matchCodeRef.current !== '' &&
           confirmedMatchCodeRef.current === matchCodeRef.current
         ) {
-          void copyEntry(entry)
+          void copyEntry(entry).then((result) => {
+            // Auto-copy often fails silently in background tabs (no focus /
+            // activation): surface the reason instead of pretending it worked.
+            if (!result.ok && roomCodeRef.current === parsed) setNotice(result.message)
+          })
         }
       } else if (event.type === 'delivered') {
         setDeliveredIds((prev) => new Set(prev).add(event.id))
@@ -363,12 +394,14 @@ function App() {
         // channel is not currently proven.
         matchCodeRef.current = ''
       } else if (event.type === 'cleared') {
+        const hadToastFocus = focusIsInToast()
         dismissArrivalState()
         clearHistory(parsed).then((next) => {
           if (roomCodeRef.current !== parsed) return
           setHistory(next)
           setHistoryCleared(true)
         })
+        if (hadToastFocus) window.requestAnimationFrame(() => document.getElementById('history-title')?.focus())
       }
     })
     setClient(nextClient)
@@ -408,6 +441,27 @@ function App() {
     if (arrivalTimerRef.current !== undefined) window.clearTimeout(arrivalTimerRef.current)
   }, [])
 
+  // Reveal a toast "View" target as soon as it actually exists in history
+  // (its async save may land after the tap).
+  useEffect(() => {
+    const id = pendingViewRef.current
+    if (!id) return
+    if (revealHistoryRow(id)) pendingViewRef.current = ''
+  }, [history, historyQuery])
+
+  // Back/forward cache restore: the WebSocket and its reconnect timer may be
+  // frozen/dead. Reconnect right away and re-sync visibility state instead of
+  // waiting out the stale page.
+  useEffect(() => {
+    function onPageShow(event: PageTransitionEvent): void {
+      setTabHidden(document.hidden)
+      if (!document.hidden) setUnread(0)
+      if (event.persisted && clientRef.current) clientRef.current.retry()
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [])
+
   function toggleAutoCopy(): void {
     const next = !autoCopy
     autoCopyRef.current = next
@@ -416,6 +470,13 @@ function App() {
   }
 
   function reset(): void {
+    // Do not leave the room's bearer code (inside its resume token key) in
+    // sessionStorage after the user explicitly leaves.
+    try {
+      if (roomCodeRef.current && deviceRef.current) {
+        sessionStorage.removeItem(`${RESUME_KEY_PREFIX}${roomCodeRef.current}:${deviceRef.current}`)
+      }
+    } catch { /* storage unavailable */ }
     clientRef.current?.close()
     clientRef.current = null
     setClient(null)
@@ -506,8 +567,8 @@ function App() {
     // Only claim the peer was cleared when the sealed control actually went
     // out on a live secure channel.
     const sent = (await clientRef.current?.sendClearHistory()) ?? false
-    if (!sent && roomCodeRef.current === activeRoom) {
-      setNotice('Cleared on this screen. The other screen could not be reached to clear its copy.')
+    if (roomCodeRef.current === activeRoom) {
+      setNotice(sent ? '' : 'Cleared on this screen. The other screen could not be reached to clear its copy.')
     }
   }
 
@@ -525,19 +586,26 @@ function App() {
 
   function confirmMatch(): void {
     const client = clientRef.current
-    // The client silently no-ops unless secure; mirror that here instead of
-    // recording a confirmation that never happened.
+    // The client rejects unless the session's current match code equals the
+    // one the user compared; mirror that here instead of recording a
+    // confirmation the client did not make (e.g. a rekey raced the click).
     if (!client?.isSecure() || !matchCode) return
     // Record BEFORE the client releases held items: its confirmMatch fires
     // the decrypted handler synchronously, and auto-copy must already see
-    // this confirmation.
+    // this confirmation. Revert if the client refused (stale code).
+    const previous = confirmedMatchCodeRef.current
     confirmedMatchCodeRef.current = matchCode
     setConfirmedMatchCode(matchCode)
-    client.confirmMatch()
+    if (!client.confirmMatch(matchCode)) {
+      confirmedMatchCodeRef.current = previous
+      setConfirmedMatchCode(previous)
+    }
   }
 
   function dismissArrival(): void {
+    const hadToastFocus = focusIsInToast()
     dismissArrivalState()
+    if (hadToastFocus) window.requestAnimationFrame(() => document.getElementById('history-title')?.focus())
   }
 
   async function copyArrival(): Promise<void> {
@@ -562,22 +630,16 @@ function App() {
     if (!lastArrival) return
     setUnread(0)
     const id = lastArrival.id
-    const land = (): boolean => {
-      const element = document.getElementById(`history-${id}`)
-      if (!element) return false
-      const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      element.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
-      element.focus({ preventScroll: true })
-      return true
+    if (revealHistoryRow(id)) {
+      pendingViewRef.current = ''
+      return
     }
-    if (!land()) {
-      // An active history search may be filtering the arrival out; clearing
-      // it makes the row exist, then land on it after the re-render.
-      setHistoryQuery('')
-      window.setTimeout(() => {
-        if (!land()) document.querySelector<HTMLInputElement>('.history-search')?.focus()
-      }, 50)
-    }
+    // The row may be filtered by an active search or still be saving (async
+    // IndexedDB write): clear the query and let the effect above land as soon
+    // as history contains the row.
+    pendingViewRef.current = id
+    setHistoryQuery('')
+    if (!document.querySelector('.history-search')) document.getElementById('history-title')?.focus()
   }
 
   function workspace(): React.JSX.Element {
@@ -614,8 +676,12 @@ function App() {
         </div>
         {status === 'error' || status === 'disconnected' ? (
           <p className="join-hint" role="alert">
-            This connection can&rsquo;t recover on its own. Your draft below is kept while you decide.
+            {statusMessage || 'This connection can\u2019t recover on its own.'} Your draft below is kept while you decide.
             <button className="text-button" type="button" onClick={reset}>Start over with a new room</button>
+          </p>
+        ) : status === 'reconnecting' ? (
+          <p className="join-hint" role="status">
+            {statusMessage || 'Connection lost. Reconnecting\u2026'} Your draft below is kept.
           </p>
         ) : null}
         {matchCode && !matchConfirmed ? (
@@ -628,7 +694,7 @@ function App() {
             <code className="match-code">{matchCode}</code>
           </section>
         ) : null}
-        <ClipboardComposer onShare={share} canShare={canShare} notice={notice} blockedMessage={secure && matchCode && !matchConfirmed ? 'Confirm the match code above to enable sharing.' : undefined} />
+        <ClipboardComposer onShare={share} canShare={canShare} notice={notice} blockedMessage={secure && matchCode && !matchConfirmed ? 'Confirm the match code above to enable sharing.' : status === 'reconnecting' ? 'Reconnecting\u2026 your draft is kept.' : undefined} />
         <ClipboardHistory entries={history} cleared={historyCleared} onClear={clearAllHistory} onDelete={deleteHistoryItem} deliveredIds={deliveredIds} highlightId={lastArrival?.id ?? ''} query={historyQuery} onQueryChange={setHistoryQuery} />
         <footer className="workspace-footer"><LockIcon size={14} /><p><strong>Private by default.</strong> Each visit makes fresh encryption keys, and your history lives only in this browser. Rooms close 30 minutes after both devices leave.</p></footer>
         {lastArrival ? (

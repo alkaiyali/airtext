@@ -81,9 +81,17 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
     fail({ kind: 'busy', message: 'The camera preview failed.' })
   }
 
+  function onVisibilityChange(): void {
+    // Stop capturing while the tab is hidden (battery/privacy indicator);
+    // decoding already skips hidden ticks, but the camera light would stay on.
+    const hidden = document.hidden
+    stream?.getTracks().forEach((track) => { track.enabled = !hidden })
+  }
+
   function cleanup(): void {
     if (timer !== undefined) window.clearInterval(timer)
     timer = undefined
+    document.removeEventListener('visibilitychange', onVisibilityChange)
     stream?.getTracks().forEach((track) => {
       track.removeEventListener('ended', onTrackEnded)
       track.stop()
@@ -140,6 +148,8 @@ export function startQrScanning({ video, onDecode, onError, onReady }: StartOpti
       // A camera that dies mid-scan (unplug, permission revoked, OS kills it
       // in background) must surface, not freeze the preview.
       mediaStream.getTracks().forEach((track) => track.addEventListener('ended', onTrackEnded))
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      onVisibilityChange()
       video.addEventListener('error', onVideoError)
       video.srcObject = mediaStream
       video.setAttribute('playsinline', 'true')

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'airtext-v7'
+const CACHE_NAME = 'airtext-v8'
 const CORE_ASSETS = ['/', '/theme.js', '/manifest.webmanifest', '/icons/icon-180.png', '/icons/icon-192.png', '/icons/icon-512.png', '/fonts/instrument-sans-latin-wght.woff2']
 
 self.addEventListener('install', (event) => {
@@ -14,12 +14,26 @@ self.addEventListener('install', (event) => {
       try {
         const html = await (await fetch('/', { cache: 'no-cache' })).text()
         const assets = new Set()
-        for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) assets.add(match[1])
-        const entryJs = [...assets].filter((asset) => asset.endsWith('.js'))
-        for (const asset of entryJs) {
+        const queue = []
+        const addAsset = (raw) => {
+          const path = raw.startsWith('/') ? raw : `/${raw}`
+          if (assets.has(path)) return
+          assets.add(path)
+          if (path.endsWith('.js')) queue.push(path)
+        }
+        // HTML uses root-relative "/assets/..." URLs.
+        for (const match of html.matchAll(/(?:src|href)="(\/?assets\/[^"]+)"/g)) addAsset(match[1])
+        // Vite 8 emits lazy-chunk references inside the entry JS as relative
+        // "assets/Name-hash.js" strings (no leading slash), and lazy chunks
+        // reference further chunks (JoinScanner -> jsQR). Follow them
+        // recursively, bounded so a surprising file cannot loop forever.
+        let fetched = 0
+        while (queue.length > 0 && fetched < 32) {
+          const asset = queue.shift()
+          fetched += 1
           try {
             const js = await (await fetch(asset)).text()
-            for (const match of js.matchAll(/\/assets\/[A-Za-z0-9_-]+\.js/g)) assets.add(match[0])
+            for (const match of js.matchAll(/(?:^|["'(/=])(assets\/[A-Za-z0-9_-]+\.(?:js|css))/g)) addAsset(match[1])
           } catch { /* one hop is best-effort */ }
         }
         await Promise.allSettled([...assets].map((asset) => cache.add(asset)))

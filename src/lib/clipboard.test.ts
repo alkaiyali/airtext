@@ -73,4 +73,22 @@ describe('copyEntry', () => {
     expect(result.ok).toBe(true)
     expect(stub.texts).toEqual(['a caption'])
   })
+
+  it('reports an image-copy failure for an image-only entry instead of "Nothing to copy."', async () => {
+    stubClipboard({ writeFails: true })
+    const result = await copyEntry(imageEntry)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.message).not.toBe('Nothing to copy.')
+      expect(result.message).toMatch(/image/i)
+    }
+  })
+
+  it('reports unavailable image copying when the browser has no image clipboard write', async () => {
+    globals.ClipboardItem = FakeClipboardItem
+    setNavigator({ clipboard: {} })
+    const result = await copyEntry(imageEntry)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toMatch(/image/i)
+  })
 })

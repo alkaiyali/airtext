@@ -3,9 +3,11 @@ import {
   deriveSession,
   exportPublicKey,
   generateKeyPair,
+  makeAckMac,
   makeConfirm,
   open,
   seal,
+  verifyAckMac,
   verifyConfirm,
 } from './crypto'
 
@@ -92,5 +94,24 @@ describe('ECDH session', () => {
     const a = await generateKeyPair()
     await expect(deriveSession(a, '!!!', 'AB12CD34', 'desktop')).rejects.toThrow()
     await expect(deriveSession(a, 'AAAA', 'AB12CD34', 'desktop')).rejects.toThrow()
+  })
+
+  it('keeps the ephemeral private key non-extractable', async () => {
+    const pair = await generateKeyPair()
+    expect(pair.privateKey.extractable).toBe(false)
+    expect(pair.publicKey.extractable).toBe(true)
+    await expect(crypto.subtle.exportKey('raw', pair.privateKey)).rejects.toThrow()
+  })
+
+  it('binds delivery acks to the sender role, so a reflected ack cannot verify', async () => {
+    const { sessionA, sessionB } = await handshake('AB12CD34')
+    // Phone's ack for an item verifies only as the phone's role.
+    const ack = await makeAckMac(sessionB.confirmKey, 'item-1', 'phone')
+    expect(await verifyAckMac(sessionA.confirmKey, 'item-1', ack, 'phone')).toBe(true)
+    expect(await verifyAckMac(sessionA.confirmKey, 'item-1', ack, 'desktop')).toBe(false)
+    // Desktop's own ack for the same id does not verify as the peer's.
+    const reflected = await makeAckMac(sessionA.confirmKey, 'item-1', 'desktop')
+    expect(await verifyAckMac(sessionA.confirmKey, 'item-1', reflected, 'phone')).toBe(false)
+    expect(await verifyAckMac(sessionA.confirmKey, 'item-2', ack, 'phone')).toBe(false)
   })
 })

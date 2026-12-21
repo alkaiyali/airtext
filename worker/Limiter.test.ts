@@ -16,6 +16,10 @@ function fakeLimiterState() {
         setAlarm: async (at: number) => {
           alarms.push(at)
         },
+        list: async () => new Map(store),
+        delete: async (keys: string[]) => {
+          for (const key of keys) store.delete(key)
+        },
         deleteAll: async () => {
           store.clear()
         },
@@ -61,15 +65,37 @@ describe('Limiter /consume', () => {
     vi.useRealTimers()
   })
 
-  it('schedules deletion of the address for when the bucket is full again', async () => {
+  it('schedules deletion for when the bucket is full, and only deletes once full', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(1_000_000)
     const { state, store, alarms } = fakeLimiterState()
     const limiter = new Limiter(state)
     await consume(limiter)
     expect(alarms.at(-1)).toBe(1_000_000 + ROOM_REFILL_MS)
+    // An early alarm (or a stale one racing a fresh consume) must not wipe a
+    // bucket that still has tokens: that would hand out a fresh burst.
+    await limiter.alarm()
+    expect(store.size).toBe(1)
+    expect(alarms.at(-1)).toBeGreaterThan(1_000_000)
+    vi.advanceTimersByTime(ROOM_REFILL_MS)
     await limiter.alarm()
     expect(store.size).toBe(0)
+    vi.useRealTimers()
+  })
+
+  it('a stale alarm cannot refill a freshly consumed bucket', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const { state, store } = fakeLimiterState()
+    const limiter = new Limiter(state)
+    for (let i = 0; i < ROOM_BURST; i += 1) await consume(limiter)
+    vi.advanceTimersByTime(ROOM_REFILL_MS)
+    expect((await consume(limiter)).status).toBe(200)
+    // The earlier alarm fires late now: bucket has 29 tokens, so keep it.
+    await limiter.alarm()
+    expect(store.size).toBe(1)
+    const bucket = [...store.values()][0] as { tokens: number }
+    expect(bucket.tokens).toBeLessThan(ROOM_BURST)
     vi.useRealTimers()
   })
 
@@ -92,5 +118,11 @@ describe('Limiter /consume', () => {
   it('rejects unknown paths', async () => {
     const limiter = new Limiter(fakeLimiterState().state)
     expect((await limiter.fetch(post('/limit', { ip: '203.0.113.7' }))).status).toBe(404)
+  })
+
+  it('rejects a JSON null or array body without throwing', async () => {
+    const limiter = new Limiter(fakeLimiterState().state)
+    expect((await limiter.fetch(post('/consume', null))).status).toBe(400)
+    expect((await limiter.fetch(post('/consume', []))).status).toBe(400)
   })
 })

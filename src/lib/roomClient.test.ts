@@ -14,6 +14,11 @@ describe('room invites', () => {
     expect(parseInvite('https://airtext.example/?join=AB12CD34')).toBe('AB12CD34')
   })
 
+  it('handles an invite URL pasted into the upper-casing manual code field', () => {
+    expect(parseInvite('HTTPS://AIRTEXT.EXAMPLE/?JOIN=AB12CD34')).toBe('AB12CD34')
+    expect(parseInvite('HTTPS://AIRTEXT.EXAMPLE/#JOIN=AB12CD34')).toBe('AB12CD34')
+  })
+
   it('rejects incomplete codes', () => {
     expect(getRoomIdFromCode('ABC')).toBeNull()
     expect(parseInvite('not a room code')).toBeNull()
@@ -45,7 +50,7 @@ describe('connect timeout', () => {
     vi.useRealTimers()
   })
 
-  it('reports the timeout and keeps retrying with backoff when the socket never opens', () => {
+  it('reports the timeout as reconnecting and keeps retrying with backoff when the socket never opens', () => {
     vi.useFakeTimers()
     const events: RoomClientEvent[] = []
     const opened: Array<{ closed: boolean }> = []
@@ -64,8 +69,9 @@ describe('connect timeout', () => {
     client.subscribe((event) => events.push(event))
     client.connect()
     vi.advanceTimersByTime(10_000)
-    const timeout = events.find((event) => event.type === 'status' && event.status === 'error')
+    const timeout = events.find((event) => event.type === 'status' && event.status === 'reconnecting')
     expect(timeout).toMatchObject({ message: 'Could not reach the room. Retrying…' })
+    expect(events.some((event) => event.type === 'status' && event.status === 'error')).toBe(false)
     expect(opened[0].closed).toBe(true)
     // A hung upgrade is usually a dead network that comes back: try again.
     vi.advanceTimersByTime(1_000)
@@ -143,6 +149,14 @@ async function waitFor(condition: () => boolean, label: string, timeoutMs = 15_0
   }
 }
 
+function fingerprint(events: RoomClientEvent[]): string {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type === 'secure') return event.fingerprint
+  }
+  return ''
+}
+
 describe('secure channel', () => {
   function linkedPair(code: string) {
     const eventsA: RoomClientEvent[] = []
@@ -150,9 +164,11 @@ describe('secure channel', () => {
     // Object properties (unlike captured locals) aren't flow-narrowed, so the
     // sockets stay reachable after the factories run.
     const sockets: { a: RelaySocket | null; b: RelaySocket | null } = { a: null, b: null }
+    const log: Array<{ from: 'a' | 'b'; message: Record<string, unknown> }> = []
     function route(from: 'a' | 'b', sender: 'desktop' | 'phone', data: string): void {
-      const message = JSON.parse(data) as { type: string }
+      const message = JSON.parse(data) as { type: string; [key: string]: unknown }
       if (!['key-exchange', 'clipboard-item', 'ack', 'clear-history'].includes(message.type)) return
+      log.push({ from, message })
       const target = from === 'a' ? sockets.b : sockets.a
       target?.deliver({ ...message, source: sender })
     }
@@ -167,30 +183,24 @@ describe('secure channel', () => {
     a.subscribe((event) => eventsA.push(event))
     b.subscribe((event) => eventsB.push(event))
     return {
-      a, b, eventsA, eventsB, sockets,
+      a, b, eventsA, eventsB, sockets, log,
       open() {
         sockets.a?.open()
         sockets.b?.open()
-        sockets.a?.deliver({ type: 'hello', version: 1, peers: 2 })
-        sockets.b?.deliver({ type: 'hello', version: 1, peers: 2 })
+        sockets.a?.deliver({ type: 'hello', version: 1, peers: 2, reply: true })
+        sockets.b?.deliver({ type: 'hello', version: 1, peers: 2, reply: true })
       },
       confirm() {
-        a.confirmMatch()
-        b.confirmMatch()
+        const codeA = fingerprint(eventsA)
+        const codeB = fingerprint(eventsB)
+        a.confirmMatch(codeA)
+        b.confirmMatch(codeB)
       },
       close() {
         a.close()
         b.close()
       },
     }
-  }
-
-  function fingerprint(events: RoomClientEvent[]): string {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i]
-      if (event.type === 'secure') return event.fingerprint
-    }
-    return ''
   }
 
   it('establishes matching fingerprints on both sides and relays text', async () => {
@@ -332,24 +342,31 @@ describe('secure channel', () => {
     client.subscribe((event) => events.push(event))
     const peer = await generateKeyPair()
     const peerPub = await exportPublicKey(peer)
+    const peerNonce = 'peer-nonce-1'
     client.connect()
     // Delivered immediately — before our generateKeyPair/export can finish.
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'early-peer',
       publicKey: peerPub,
+      nonce: peerNonce,
       createdAt: 1,
       source: 'phone',
     })
     holder.socket?.open()
-    await waitFor(() => sent.some((data) => JSON.parse(data).type === 'key-exchange'), 'introduction')
-    const intro = JSON.parse(sent.find((data) => JSON.parse(data).type === 'key-exchange')!) as { publicKey: string }
-    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34', 'phone')
+    const exchanges = () => sent.map((data) => JSON.parse(data) as Record<string, unknown>).filter((m) => m.type === 'key-exchange')
+    await waitFor(() => exchanges().some((m) => m.reply === true), 'reply to early peer')
+    const clientPub = String(exchanges()[0].publicKey)
+    const session = await deriveSession(peer, clientPub, 'AB12CD34', 'phone')
+    const reply = exchanges().filter((m) => m.reply === true).at(-1)!
+    // Peer answers our reply with a reply confirmation binding both nonces.
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'peer-confirm',
       publicKey: peerPub,
-      confirm: await makeConfirm(session.confirmKey, peerPub, intro.publicKey),
+      confirm: await makeConfirm(session.confirmKey, peerPub, clientPub, `n:${String(reply.nonce)}:${peerNonce}`),
+      reply: true,
+      nonce: peerNonce,
       createdAt: 2,
       source: 'phone',
     })
@@ -402,19 +419,19 @@ describe('secure channel', () => {
     pair.b.connect()
     pair.open()
     await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
-    pair.a.confirmMatch()
+    pair.a.confirmMatch(fingerprint(pair.eventsA))
     await pair.a.sendClipboardItem('held-1', 5, { text: 'wait for B', kind: 'text' })
     await new Promise((resolve) => setTimeout(resolve, 50))
     // B has not compared codes yet: nothing reaches its history or clipboard.
     expect(pair.eventsB.some((event) => event.type === 'decrypted')).toBe(false)
     expect(pair.eventsA.some((event) => event.type === 'delivered')).toBe(false)
-    pair.b.confirmMatch()
+    pair.b.confirmMatch(fingerprint(pair.eventsB))
     await waitFor(() => pair.eventsB.some((event) => event.type === 'decrypted'), 'release on confirm')
     await waitFor(() => pair.eventsA.some((event) => event.type === 'delivered'), 'ack after release')
     pair.close()
   })
 
-  it('ignores clear-history from a peer this user has not confirmed', async () => {
+  it('holds clear-history from an unconfirmed peer and applies it on confirm', async () => {
     const pair = linkedPair('AB12CD34')
     pair.a.connect()
     pair.b.connect()
@@ -422,10 +439,46 @@ describe('secure channel', () => {
     await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
     // Unconfirmed on A's side too: A refuses to send at all.
     expect(await pair.a.sendClearHistory()).toBe(false)
-    pair.a.confirmMatch()
+    pair.a.confirmMatch(fingerprint(pair.eventsA))
     expect(await pair.a.sendClearHistory()).toBe(true)
     await new Promise((resolve) => setTimeout(resolve, 50))
+    // B has not confirmed A's code yet: the control is held, not applied
+    // and not silently lost.
     expect(pair.eventsB.some((event) => event.type === 'cleared')).toBe(false)
+    pair.b.confirmMatch(fingerprint(pair.eventsB))
+    await waitFor(() => pair.eventsB.some((event) => event.type === 'cleared'), 'held clear applied on confirm')
+    pair.close()
+  })
+
+  it('refuses to confirm a fingerprint that is not the current session', async () => {
+    const pair = linkedPair('AB12CD34')
+    pair.a.connect()
+    pair.b.connect()
+    pair.open()
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    expect(pair.a.confirmMatch('0000 0000 0000 0000 0000 0000')).toBe(false)
+    await expect(pair.a.sendClipboardItem('not-confirmed', 1, { text: 'nope', kind: 'text' })).rejects.toThrow(/confirm/)
+    expect(pair.a.confirmMatch(fingerprint(pair.eventsA))).toBe(true)
+    pair.close()
+  })
+
+  it('ignores a replayed confirmation after the peer leaves', async () => {
+    const pair = linkedPair('AB12CD34')
+    pair.a.connect()
+    pair.b.connect()
+    pair.open()
+    await waitFor(() => fingerprint(pair.eventsA) !== '' && fingerprint(pair.eventsB) !== '', 'secure channel')
+    const oldReply = [...pair.log].reverse().find((entry) => entry.from === 'b' && entry.message.type === 'key-exchange' && entry.message.reply === true)
+    expect(oldReply).toBeDefined()
+    const securesBefore = pair.eventsA.filter((event) => event.type === 'secure').length
+    // B actually goes away (no live peer to answer A's re-introduction), the
+    // relay announces the departure, then replays B's earlier reply.
+    pair.b.close()
+    pair.sockets.a!.deliver({ type: 'peer-left', peers: 1 })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    pair.sockets.a!.deliver({ ...oldReply!.message, source: 'phone' })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(pair.eventsA.filter((event) => event.type === 'secure')).toHaveLength(securesBefore)
     pair.close()
   })
 
@@ -450,7 +503,8 @@ describe('secure channel', () => {
 })
 
 describe('sendClipboardItem size guard', () => {
-  /** A client paired against a real (test-side) peer key, driven to secure. */
+  /** A client paired against a real (test-side) peer key, driven to secure
+   * through the reply-confirmation handshake (both nonces bound). */
   async function securedClient() {
     const sent: string[] = []
     const events: RoomClientEvent[] = []
@@ -462,23 +516,40 @@ describe('sendClipboardItem size guard', () => {
     client.subscribe((event) => events.push(event))
     client.connect()
     holder.socket?.open()
-    // Wait for our introduction, then answer as the peer with real crypto.
-    await waitFor(() => sent.some((data) => JSON.parse(data).type === 'key-exchange'), 'introduction')
-    const intro = JSON.parse(sent.find((data) => JSON.parse(data).type === 'key-exchange')!) as { publicKey: string }
+    const exchanges = (from = 0) => sent.slice(from)
+      .map((data) => JSON.parse(data) as Record<string, unknown>)
+      .filter((message) => message.type === 'key-exchange')
+    await waitFor(() => exchanges().length > 0, 'introduction')
+    const intro = exchanges()[0]
+    const ownPublicKey = String(intro.publicKey)
+    holder.socket?.deliver({ type: 'hello', version: 1, peers: 2, reply: true })
     const peer = await generateKeyPair()
     const peerPub = await exportPublicKey(peer)
-    const session = await deriveSession(peer, intro.publicKey, 'AB12CD34', 'phone')
+    const session = await deriveSession(peer, ownPublicKey, 'AB12CD34', 'phone')
+    const peerNonce = 'peer-n1'
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'peer-1',
       publicKey: peerPub,
-      confirm: await makeConfirm(session.confirmKey, peerPub, intro.publicKey),
+      nonce: peerNonce,
       createdAt: 1,
       source: 'phone',
     })
+    await waitFor(() => exchanges().some((message) => message.reply === true), 'reply')
+    const replyNonce = String(exchanges().filter((message) => message.reply === true).at(-1)!.nonce)
+    holder.socket?.deliver({
+      type: 'key-exchange',
+      id: 'peer-2',
+      publicKey: peerPub,
+      confirm: await makeConfirm(session.confirmKey, peerPub, ownPublicKey, `n:${replyNonce}:${peerNonce}`),
+      reply: true,
+      nonce: peerNonce,
+      createdAt: 2,
+      source: 'phone',
+    })
     await waitFor(() => events.some((event) => event.type === 'secure'), 'secure')
-    client.confirmMatch()
-    return { client, sent, events, session, holder, peerPub, ownPublicKey: intro.publicKey }
+    expect(client.confirmMatch(fingerprint(events))).toBe(true)
+    return { client, sent, events, session, holder, peerPub, ownPublicKey, peerNonce }
   }
 
   it('sends an item at the documented text limit', async () => {
@@ -498,41 +569,78 @@ describe('sendClipboardItem size guard', () => {
   })
 
   it('resends unacknowledged items after the channel re-secures', async () => {
-    const { client, sent, session, holder, peerPub, ownPublicKey } = await securedClient()
+    const { client, sent, session, holder, peerPub, ownPublicKey, peerNonce } = await securedClient()
     await client.sendClipboardItem('lost', 1, { text: 'dropped in flight', kind: 'text' })
     await client.sendClipboardItem('acked', 2, { text: 'made it', kind: 'text' })
-    holder.socket?.deliver({ type: 'ack', id: 'acked', mac: await makeAckMac(session.confirmKey, 'acked') })
+    holder.socket?.deliver({ type: 'ack', id: 'acked', mac: await makeAckMac(session.confirmKey, 'acked', 'phone') })
     await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(sent.some((data) => {
+      const message = JSON.parse(data) as { type: string; id?: string }
+      return message.type === 'clipboard-item' && message.id === 'lost'
+    })).toBe(true)
 
-    // The link drops and comes back; the peer re-confirms the same session.
+    // The link drops and comes back with a fresh client nonce; the peer
+    // answers with a reply confirmation binding both nonces.
+    const beforeRetry = sent.length
     client.retry()
     holder.socket?.open()
-    holder.socket?.deliver({ type: 'key-exchange', id: 'peer-2', publicKey: peerPub, confirm: await makeConfirm(session.confirmKey, peerPub, ownPublicKey), createdAt: 2, source: 'phone' })
+    const newExchanges = () => sent.slice(beforeRetry)
+      .map((data) => JSON.parse(data) as Record<string, unknown>)
+      .filter((message) => message.type === 'key-exchange')
+    await waitFor(() => newExchanges().length > 0, 'reconnect introduction')
+    const newNonce = String(newExchanges()[0].nonce)
     const before = sent.length
+    holder.socket?.deliver({
+      type: 'key-exchange',
+      id: 'peer-3',
+      publicKey: peerPub,
+      reply: true,
+      nonce: peerNonce,
+      confirm: await makeConfirm(session.confirmKey, peerPub, ownPublicKey, `n:${newNonce}:${peerNonce}`),
+      createdAt: 3,
+      source: 'phone',
+    })
     await waitFor(() => sent.slice(before).some((data) => JSON.parse(data).type === 'clipboard-item'), 'resend')
     const resent = sent.slice(before).map((data) => JSON.parse(data) as { type: string; id?: string }).filter((m) => m.type === 'clipboard-item')
     expect(resent.map((m) => m.id)).toEqual(['lost'])
     client.close()
   })
 
-  it('does not resend pending items to a different peer key', async () => {
-    const { client, sent, events, holder, ownPublicKey } = await securedClient()
+  it('does not resend pending items to a different peer key, and says so', async () => {
+    const { client, sent, events, holder, ownPublicKey, session } = await securedClient()
     await client.sendClipboardItem('pending-for-old-peer', 1, { text: 'old session only', kind: 'text' })
     const before = sent.length
 
     const intruder = await generateKeyPair()
     const intruderPub = await exportPublicKey(intruder)
     const intruderSession = await deriveSession(intruder, ownPublicKey, 'AB12CD34', 'phone')
+    const intruderNonce = 'intruder-n1'
     holder.socket?.deliver({
       type: 'key-exchange',
       id: 'intruder',
       publicKey: intruderPub,
-      confirm: await makeConfirm(intruderSession.confirmKey, intruderPub, ownPublicKey),
+      nonce: intruderNonce,
       createdAt: 3,
       source: 'phone',
     })
+    const replies = () => sent.slice(before)
+      .map((data) => JSON.parse(data) as Record<string, unknown>)
+      .filter((message) => message.type === 'key-exchange' && message.reply === true)
+    await waitFor(() => replies().length > 0, 'reply to intruder')
+    const clientNonce = String(replies()[0].nonce)
+    holder.socket?.deliver({
+      type: 'key-exchange',
+      id: 'intruder-reply',
+      publicKey: intruderPub,
+      reply: true,
+      nonce: intruderNonce,
+      confirm: await makeConfirm(intruderSession.confirmKey, intruderPub, ownPublicKey, `n:${clientNonce}:${intruderNonce}`),
+      createdAt: 4,
+      source: 'phone',
+    })
     await waitFor(() => events.filter((event) => event.type === 'secure').length >= 2, 'new secure channel')
-    await expect(client.sendClipboardItem('new-peer', 4, { text: 'not confirmed', kind: 'text' })).rejects.toThrow(/confirm/)
+    await expect(client.sendClipboardItem('new-peer', 5, { text: 'not confirmed', kind: 'text' })).rejects.toThrow(/confirm/)
+    await waitFor(() => events.some((event) => event.type === 'notice' && /reconnected/i.test(event.message)), 'stranded notice')
     await new Promise((resolve) => setTimeout(resolve, 1_300))
 
     const resent = sent
@@ -540,6 +648,44 @@ describe('sendClipboardItem size guard', () => {
       .map((data) => JSON.parse(data) as { type: string; id?: string })
       .filter((message) => message.type === 'clipboard-item')
     expect(resent).toHaveLength(0)
+    expect(session.confirmKey).toBeDefined()
+    client.close()
+  })
+
+  it('does not ack an unseen far-behind sequence item it did not deliver', async () => {
+    const { client, sent, events, session, holder } = await securedClient()
+    const { seal } = await import('./crypto')
+    const deliverPeerItem = async (id: string, seq: number, text: string) => {
+      const sealed = await seal(session.sendKey, JSON.stringify({ id, text, createdAt: 10, seq, kind: 'text' }), 'clipboard-item')
+      holder.socket?.deliver({ type: 'clipboard-item', id, sealed, createdAt: 10, source: 'phone' })
+    }
+    await deliverPeerItem('newer', 600, 'newer item')
+    await waitFor(() => events.some((event) => event.type === 'decrypted'), 'newer item delivered')
+    const before = sent.length
+    await deliverPeerItem('lagging', 1, 'lagging first delivery')
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    const sentAfter = sent.slice(before).map((data) => JSON.parse(data) as { type: string; id?: string })
+    expect(sentAfter.filter((message) => message.type === 'ack' && message.id === 'lagging')).toHaveLength(0)
+    expect(events.filter((event) => event.type === 'decrypted')).toHaveLength(1)
+    client.close()
+  })
+
+  it('ignores a reflected ack and its own item id played back by the relay', async () => {
+    const { client, sent, events, session, holder } = await securedClient()
+    await client.sendClipboardItem('drop-me', 1, { text: 'should stay pending', kind: 'text' })
+    // Relay reflects the item id back: the sender must not ack its own item.
+    holder.socket?.deliver({ type: 'clipboard-item', id: 'drop-me', sealed: 'AAAA.AAAA', createdAt: 1, source: 'phone' })
+    // Relay reflects a sender-role ack: it must not verify as the phone's.
+    holder.socket?.deliver({ type: 'ack', id: 'drop-me', mac: await makeAckMac(session.confirmKey, 'drop-me', 'desktop') })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    expect(sent.some((data) => {
+      const message = JSON.parse(data) as { type: string; id?: string }
+      return message.type === 'ack' && message.id === 'drop-me'
+    })).toBe(false)
+    expect(events.some((event) => event.type === 'delivered')).toBe(false)
+    // A genuine peer-role ack still delivers.
+    holder.socket?.deliver({ type: 'ack', id: 'drop-me', mac: await makeAckMac(session.confirmKey, 'drop-me', 'phone') })
+    await waitFor(() => events.some((event) => event.type === 'delivered'), 'genuine ack delivered')
     client.close()
   })
 
@@ -589,12 +735,24 @@ describe('relay errors', () => {
   }
 
   it('treats a transient third socket in the tally as connected, not waiting', async () => {
-    const { events, fire } = scriptedClient()
-    fire('message', { data: JSON.stringify({ type: 'hello', version: 1, peers: 3 }) })
+    const { client, events, fire } = scriptedClient()
+    fire('message', { data: JSON.stringify({ type: 'hello', version: 1, peers: 3, reply: true }) })
     await new Promise((resolve) => setTimeout(resolve, 0))
     const statuses = events.filter((e) => e.type === 'status').map((e) => (e.type === 'status' ? e.status : ''))
     expect(statuses[statuses.length - 1]).toBe('connected')
     expect(statuses).not.toContain('waiting')
+    client.close()
+  })
+
+  it('ignores the upgrade-time greeting hello for status and acceptance', async () => {
+    const { client, events, fire } = scriptedClient()
+    fire('message', { data: JSON.stringify({ type: 'hello', version: 1, peers: 0 }) })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(events.some((event) => event.type === 'status' && event.status === 'waiting')).toBe(false)
+    fire('message', { data: JSON.stringify({ type: 'hello', version: 1, peers: 2, reply: true }) })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(events.some((event) => event.type === 'status' && event.status === 'connected')).toBe(true)
+    client.close()
   })
 
   it('reports a throttled item as a notice, not a connection issue', async () => {

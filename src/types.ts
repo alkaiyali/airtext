@@ -11,7 +11,7 @@ export interface ClipboardEntry {
   roomId?: string
 }
 
-export type RoomStatus = 'idle' | 'connecting' | 'waiting' | 'connected' | 'disconnected' | 'error'
+export type RoomStatus = 'idle' | 'connecting' | 'reconnecting' | 'waiting' | 'connected' | 'disconnected' | 'error'
 
 export const MAX_TEXT_LENGTH = 100_000
 export const MAX_IMAGE_BYTES = 350_000
@@ -60,7 +60,7 @@ export type ClientMessage =
   | { type: 'ping'; timestamp: number }
 
 export type ServerMessage =
-  | { type: 'hello'; version: 1; peers: number }
+  | { type: 'hello'; version: 1; peers: number; reply?: true }
   | { type: 'peer-joined'; peers: number }
   | { type: 'peer-left'; peers: number }
   | { type: 'clipboard-item'; id: string; sealed: string; createdAt: number; source: DeviceKind }
@@ -76,7 +76,7 @@ export function isServerMessage(value: unknown): value is ServerMessage {
   if (typeof message.type !== 'string') return false
 
   if (message.type === 'hello') {
-    return message.version === 1 && isPeerCount(message.peers)
+    return message.version === 1 && isPeerCount(message.peers) && (message.reply === undefined || message.reply === true)
   }
   if (message.type === 'peer-joined' || message.type === 'peer-left') {
     return isPeerCount(message.peers)

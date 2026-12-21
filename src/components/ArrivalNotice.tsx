@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { CheckIcon, CopyIcon } from './icons'
 import type { ClipboardEntry } from '../types'
 
@@ -33,17 +34,27 @@ function snippetFor(entry: ClipboardEntry): string {
  * user has seen value — not before.
  */
 export function ArrivalNotice({ entry, peerName, copied, autoCopy, onCopy, onView, onDismiss, onEnableAutoCopy, onHold, onRelease }: ArrivalNoticeProps) {
+  // Hover and focus are tracked separately: moving the mouse off a toast
+  // whose button still has keyboard focus must not resume the dismiss timer
+  // and unmount the focused control under the user.
+  const hoveredRef = useRef(false)
+  const focusedRef = useRef(false)
+  function releaseIfIdle(): void {
+    if (!hoveredRef.current && !focusedRef.current) onRelease?.()
+  }
   return (
     <div
       className="arrival-toast"
       role="status"
       aria-live="polite"
-      onMouseEnter={onHold}
-      onMouseLeave={onRelease}
-      onFocus={onHold}
+      onMouseEnter={() => { hoveredRef.current = true; onHold?.() }}
+      onMouseLeave={() => { hoveredRef.current = false; releaseIfIdle() }}
+      onFocus={() => { focusedRef.current = true; onHold?.() }}
       onBlur={(event) => {
         // Focus moving between toast buttons is still interaction.
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onRelease?.()
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+        focusedRef.current = false
+        releaseIfIdle()
       }}
     >
       <div className="arrival-text">

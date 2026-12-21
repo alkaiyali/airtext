@@ -81,4 +81,78 @@ describe('history store on IndexedDB', () => {
     expect(await loadHistory('ROOM0001')).toEqual([])
     expect((await loadHistory('ROOM0002')).map((e) => e.id)).toEqual(['b2'])
   })
+
+  it('reconciles a clear made during a broken-IDB session instead of resurrecting entries', async () => {
+    vi.resetModules()
+    const store = await import('./historyStore')
+    await store.saveEntry(entry('keep1', 'one', 1000), 'ROOM0001')
+    await store.saveEntry(entry('gone2', 'two', 2000), 'ROOM0001')
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementationOnce(() => {
+      throw new Error('idb down')
+    })
+    // First read fails: the module latches to the fallback for this session.
+    expect(await store.loadHistory('ROOM0001')).toEqual([])
+    await store.clearHistory('ROOM0001')
+    spy.mockRestore()
+    // "Reload": a fresh module retries IDB and reconciles the pending clear.
+    vi.resetModules()
+    const fresh = await import('./historyStore')
+    expect(await fresh.loadHistory('ROOM0001')).toEqual([])
+    vi.resetModules()
+    const again = await import('./historyStore')
+    expect(await again.loadHistory('ROOM0001')).toEqual([])
+    expect(backing.has('airtext-history')).toBe(false)
+  })
+
+  it('reconciles a delete made during a broken-IDB session and keeps other entries', async () => {
+    vi.resetModules()
+    const store = await import('./historyStore')
+    await store.saveEntry(entry('keep', 'keep me', 1000), 'ROOM0001')
+    await store.saveEntry(entry('gone', 'delete me', 2000), 'ROOM0001')
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementationOnce(() => {
+      throw new Error('idb down')
+    })
+    expect(await store.loadHistory('ROOM0001')).toEqual([])
+    await store.deleteEntry('gone', 'ROOM0001')
+    spy.mockRestore()
+    vi.resetModules()
+    const fresh = await import('./historyStore')
+    expect((await fresh.loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['keep'])
+    vi.resetModules()
+    const again = await import('./historyStore')
+    expect((await again.loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['keep'])
+  })
+
+  it('merges a save made during a broken-IDB session with existing IDB entries', async () => {
+    vi.resetModules()
+    const store = await import('./historyStore')
+    await store.saveEntry(entry('old', 'already stored', 1000), 'ROOM0001')
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementationOnce(() => {
+      throw new Error('idb down')
+    })
+    expect(await store.loadHistory('ROOM0001')).toEqual([])
+    await store.saveEntry(entry('new', 'saved while broken', 3000), 'ROOM0001')
+    spy.mockRestore()
+    vi.resetModules()
+    const fresh = await import('./historyStore')
+    expect((await fresh.loadHistory('ROOM0001')).map((e) => e.id)).toEqual(['new', 'old'])
+  })
+
+  it('reconciles a full clear made during a broken-IDB session', async () => {
+    vi.resetModules()
+    const store = await import('./historyStore')
+    await store.saveEntry(entry('a1', 'one', 1000), 'ROOM0001')
+    await store.saveEntry(entry('b2', 'two', 2000), 'ROOM0002')
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementationOnce(() => {
+      throw new Error('idb down')
+    })
+    expect(await store.loadHistory('ROOM0001')).toEqual([])
+    await store.clearHistory()
+    spy.mockRestore()
+    vi.resetModules()
+    const fresh = await import('./historyStore')
+    expect(await fresh.loadHistory('ROOM0001')).toEqual([])
+    expect(await fresh.loadHistory('ROOM0002')).toEqual([])
+    expect(backing.has('airtext-history')).toBe(false)
+  })
 })

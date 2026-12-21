@@ -66,6 +66,7 @@ export function ClipboardHistory({ entries, cleared = false, onClear, onDelete, 
   const setQuery = onQueryChange ?? setInternalQuery
   const copiedTimerRef = useRef<number | undefined>(undefined)
   const confirmTimerRef = useRef<number | undefined>(undefined)
+  const confirmArmedAtRef = useRef(0)
 
   useEffect(() => () => {
     if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
@@ -99,13 +100,18 @@ export function ClipboardHistory({ entries, cleared = false, onClear, onDelete, 
     window.requestAnimationFrame(focusHistoryHeading)
   }
 
-  function handleClear(): void {
+  function handleClear(event: React.MouseEvent<HTMLButtonElement>): void {
     if (!confirming) {
+      confirmArmedAtRef.current = Date.now()
       setConfirming(true)
       if (confirmTimerRef.current !== undefined) window.clearTimeout(confirmTimerRef.current)
       confirmTimerRef.current = window.setTimeout(() => setConfirming(false), 3000)
       return
     }
+    // A double-click's second click, or key auto-repeat on the button that
+    // just changed label, must not blow through the confirmation and wipe
+    // both screens. Require a deliberate second press after a short guard.
+    if (Date.now() - confirmArmedAtRef.current < 450 || event.detail > 1) return
     setConfirming(false)
     if (confirmTimerRef.current !== undefined) window.clearTimeout(confirmTimerRef.current)
     confirmTimerRef.current = undefined

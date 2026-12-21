@@ -45,8 +45,15 @@ function withSecurityHeaders(response: Response, requestUrl: string): Response {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value)
   }
-  const is404 = new URL(requestUrl).pathname.endsWith('/404.html')
-  if (!(is404 && headers.has('Content-Security-Policy'))) {
+  // A 404 document is the static link-only page: keep its stricter CSP when
+  // the asset layer supplied one, or pin the strict policy ourselves. Key on
+  // the response status, not the request path (a Worker error page can be a
+  // 404 for any pathname).
+  if (response.status === 404) {
+    if (!headers.has('Content-Security-Policy')) {
+      headers.set('Content-Security-Policy', "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    }
+  } else {
     headers.set('Content-Security-Policy', contentSecurityPolicy(requestUrl))
   }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })

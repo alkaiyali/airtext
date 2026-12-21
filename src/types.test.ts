@@ -67,6 +67,8 @@ describe('relay message validation', () => {
   it('accepts valid server messages', () => {
     expect(isServerMessage(clipboard)).toBe(true)
     expect(isServerMessage({ type: 'hello', version: 1, peers: 2 })).toBe(true)
+    expect(isServerMessage({ type: 'hello', version: 1, peers: 2, reply: true })).toBe(true)
+    expect(isServerMessage({ type: 'hello', version: 1, peers: 2, reply: false })).toBe(false)
     expect(isServerMessage({ type: 'pong', timestamp: 1 })).toBe(true)
   })
 

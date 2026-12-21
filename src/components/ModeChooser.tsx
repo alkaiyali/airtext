@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import type { DeviceKind } from '../types'
 import { ChevronRightIcon, ComputerIcon, LockIcon, PhoneIcon } from './icons'
 import { TrustSteps } from './TrustSteps'
@@ -8,9 +9,15 @@ interface ModeChooserProps {
 }
 
 export function ModeChooser({ preferred, onChoose }: ModeChooserProps) {
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  // Entering (or leaving the workspace back to) this screen is a view
+  // change: focus the heading so keyboard/screen-reader users land on it.
+  useEffect(() => {
+    headingRef.current?.focus()
+  }, [])
   return (
     <section className="screen mode-chooser" aria-labelledby="mode-title">
-      <h1 id="mode-title">Move text between your screens.</h1>
+      <h1 id="mode-title" ref={headingRef} tabIndex={-1}>Move text between your screens.</h1>
       <p className="lede">Open airtext on your computer and phone, scan once, and share both ways. No app, no account.</p>
       <div className="option-list" role="group" aria-label="Choose your device">
         <button className="option" type="button" onClick={() => onChoose('desktop')}>

@@ -16,6 +16,10 @@
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Resource-Policy: same-origin
   Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+  # Static-asset and unmatched-404 fallback: link-only documents need nothing.
+  # Document routes ("/", "/index.html") run through the Worker, which replaces
+  # this with the real app CSP pinned to the serving host.
+  Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 
 # The 404 document is served by the asset layer (no Worker), so pin a CSP
 # here too: it is a static link-only page and needs nothing at all.
@@ -44,7 +48,8 @@
   Cache-Control: public, max-age=31536000, immutable
 
 /fonts/*
-  Cache-Control: public, max-age=31536000, immutable
+  # Fixed, unhashed filenames: a bounded TTL instead of a year-long immutable.
+  Cache-Control: public, max-age=604800
 
 /icons/*
   Cache-Control: public, max-age=604800

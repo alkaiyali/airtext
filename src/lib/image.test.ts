@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest'
-import { dataUrlToBlob, needsImageDownscale } from './image'
-import { MAX_IMAGE_BYTES } from '../types'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  dataUrlToBlob,
+  dataUrlToPngBlob,
+  imageDimensionsFromDataUrl,
+  imageFitsReceiveBudget,
+  parseImageDimensions,
+} from './image'
 
 describe('dataUrlToBlob', () => {
   it('decodes base64 data URLs without fetch (blocked by the CSP)', async () => {
@@ -14,25 +19,87 @@ describe('dataUrlToBlob', () => {
   })
 })
 
-describe('needsImageDownscale', () => {
-  it('sends small webp/jpeg/gif verbatim', () => {
-    expect(needsImageDownscale({ type: 'image/webp', size: 1000 })).toBe(false)
-    expect(needsImageDownscale({ type: 'image/jpeg', size: 1000 })).toBe(false)
-    expect(needsImageDownscale({ type: 'image/gif', size: 1000 })).toBe(false)
+function pngHeader(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(24)
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+  const view = new DataView(bytes.buffer)
+  view.setUint32(16, width)
+  view.setUint32(20, height)
+  return bytes
+}
+
+function gifHeader(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(10)
+  bytes.set([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+  bytes[6] = width & 0xff
+  bytes[7] = width >> 8
+  bytes[8] = height & 0xff
+  bytes[9] = height >> 8
+  return bytes
+}
+
+function webpVp8xHeader(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(30)
+  bytes.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58])
+  const w = width - 1
+  const h = height - 1
+  bytes[24] = w & 0xff
+  bytes[25] = (w >> 8) & 0xff
+  bytes[26] = (w >> 16) & 0xff
+  bytes[27] = h & 0xff
+  bytes[28] = (h >> 8) & 0xff
+  bytes[29] = (h >> 16) & 0xff
+  return bytes
+}
+
+function jpegHeader(width: number, height: number): Uint8Array {
+  // SOI + APP0 (16-byte segment) + SOF0 (17-byte segment) with the dimensions.
+  const bytes = new Uint8Array([
+    0xff, 0xd8,
+    0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+  ])
+  return bytes
+}
+
+function dataUrlFor(bytes: Uint8Array, type = 'image/png'): string {
+  return `data:${type};base64,${Buffer.from(bytes).toString('base64')}`
+}
+
+const globals = globalThis as unknown as Record<string, unknown>
+const originalBitmap = globals.createImageBitmap
+afterEach(() => {
+  globals.createImageBitmap = originalBitmap
+})
+
+describe('parseImageDimensions', () => {
+  it('reads PNG, GIF, JPEG and WebP headers without decoding', () => {
+    expect(parseImageDimensions(pngHeader(320, 240))).toEqual({ width: 320, height: 240 })
+    expect(parseImageDimensions(gifHeader(640, 480))).toEqual({ width: 640, height: 480 })
+    expect(parseImageDimensions(jpegHeader(1024, 768))).toEqual({ width: 1024, height: 768 })
+    expect(parseImageDimensions(webpVp8xHeader(800, 600))).toEqual({ width: 800, height: 600 })
   })
 
-  it('re-encodes every type the peer would reject verbatim, at any size', () => {
-    // Regression: small SVG/HEIC/AVIF uploads used to be sent as-is and the
-    // receiving side silently dropped them while the sender saw "sent".
-    expect(needsImageDownscale({ type: 'image/png', size: 1000 })).toBe(true)
-    expect(needsImageDownscale({ type: 'image/svg+xml', size: 1000 })).toBe(true)
-    expect(needsImageDownscale({ type: 'image/heic', size: 1000 })).toBe(true)
-    expect(needsImageDownscale({ type: 'image/avif', size: 1000 })).toBe(true)
-    expect(needsImageDownscale({ type: 'image/bmp', size: 1000 })).toBe(true)
+  it('returns null for truncated or unrecognized headers', () => {
+    expect(parseImageDimensions(new Uint8Array([1, 2, 3]))).toBeNull()
+    expect(parseImageDimensions(pngHeader(10, 10).slice(0, 20))).toBeNull()
+    expect(parseImageDimensions(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]))).toBeNull()
+  })
+})
+
+describe('image dimension budget', () => {
+  it('rejects a small data URL that declares huge pixel dimensions', () => {
+    const bomb = dataUrlFor(pngHeader(30_000, 30_000))
+    expect(imageDimensionsFromDataUrl(bomb)).toEqual({ width: 30_000, height: 30_000 })
+    expect(imageFitsReceiveBudget(bomb)).toBe(false)
+    expect(imageFitsReceiveBudget(dataUrlFor(pngHeader(1600, 1200)))).toBe(true)
   })
 
-  it('downscales anything over the byte budget, even a verbatim type', () => {
-    expect(needsImageDownscale({ type: 'image/jpeg', size: MAX_IMAGE_BYTES + 1 })).toBe(true)
-    expect(needsImageDownscale({ type: 'image/gif', size: MAX_IMAGE_BYTES + 1 })).toBe(true)
+  it('rejects an oversized declared copy before any decode is attempted', async () => {
+    const bitmap = vi.fn()
+    globals.createImageBitmap = bitmap
+    const bomb = dataUrlFor(pngHeader(40_000, 40_000))
+    await expect(dataUrlToPngBlob(bomb)).rejects.toThrow(/too large/)
+    expect(bitmap).not.toHaveBeenCalled()
   })
 })

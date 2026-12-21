@@ -59,7 +59,9 @@ function base64UrlToBytes(text: string): Uint8Array<ArrayBuffer> {
 }
 
 export async function generateKeyPair(): Promise<CryptoKeyPair> {
-  return await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])
+  // The private half is non-extractable: only the public point is exported.
+  // WebCrypto keeps the public key extractable when the pair is generated this way.
+  return await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits'])
 }
 
 /** Export the public half as base64url of the 65-byte uncompressed point. */
@@ -185,15 +187,23 @@ function confirmMessage(senderPublicKey: string, peerPublicKey: string, transcri
 }
 
 /** Authenticate a delivery ack: only a holder of the session confirm key can
- * produce one, so a relay that drops an item cannot forge its receipt. */
-export async function makeAckMac(confirmKey: CryptoKey, id: string): Promise<string> {
-  const mac = await crypto.subtle.sign('HMAC', confirmKey, enc(`airtext-ack:${id}`))
+ * produce one, so a relay that drops an item cannot forge its receipt. The
+ * sender's device role is bound into the MAC: both peers share confirmKey, so
+ * without it a relay could reflect a sender's own ack (produced when the item
+ * id is played back to it) and mark a dropped item delivered. */
+export async function makeAckMac(confirmKey: CryptoKey, id: string, senderRole: DeviceRole): Promise<string> {
+  const mac = await crypto.subtle.sign('HMAC', confirmKey, enc(`airtext-ack-v2:${senderRole}:${id}`))
   return bytesToBase64Url(mac)
 }
 
-export async function verifyAckMac(confirmKey: CryptoKey, id: string, mac: string): Promise<boolean> {
+export async function verifyAckMac(confirmKey: CryptoKey, id: string, mac: string, senderRole: DeviceRole): Promise<boolean> {
   try {
-    return await crypto.subtle.verify('HMAC', confirmKey, mac.length ? base64UrlToBytes(mac) : new Uint8Array(0), enc(`airtext-ack:${id}`))
+    return await crypto.subtle.verify(
+      'HMAC',
+      confirmKey,
+      mac.length ? base64UrlToBytes(mac) : new Uint8Array(0),
+      enc(`airtext-ack-v2:${senderRole}:${id}`),
+    )
   } catch {
     return false
   }

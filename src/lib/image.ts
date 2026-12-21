@@ -2,17 +2,129 @@ import { MAX_IMAGE_BYTES } from '../types'
 
 const MAX_DIMENSION = 1600
 // Bound the canvas a clipboard PNG conversion may allocate: a highly
-// compressed verbatim image can claim absurd dimensions.
+// compressed image can claim absurd dimensions.
 const MAX_COPY_PIXELS = 25_000_000
+// Pre-decode budget for files the user attaches: a tiny solid PNG/GIF/WebP
+// can declare 30,000×30,000 (multiple GB of RGBA) and crash the tab on decode.
+// Real phone photos/screenshots are far below this.
+const MAX_SOURCE_PIXELS = 40_000_000
+const MAX_SOURCE_EDGE = 16_384
+// Received images are produced by the sender's re-encode (max 1600 px edge),
+// with headroom for older verbatim images still in history/transit.
+const MAX_RECEIVE_PIXELS = 25_000_000
 
-// Types the receiving side accepts verbatim (mirrors isSafeImageDataUrl in
-// types.ts). Everything else — PNG (chunky), SVG, HEIC, AVIF, BMP… — must go
-// through the downscale/re-encode pipeline, or the peer silently drops it:
-// it only ever sees the re-encoded webp/jpeg output.
-const VERBATIM_IMAGE_TYPES = new Set(['image/webp', 'image/jpeg', 'image/gif'])
+export interface ImageDimensions {
+  width: number
+  height: number
+}
 
-export function needsImageDownscale(blob: { type: string; size: number }): boolean {
-  return blob.size > MAX_IMAGE_BYTES || !VERBATIM_IMAGE_TYPES.has(blob.type)
+function readU32BE(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0
+}
+
+function ascii(bytes: Uint8Array, offset: number, length: number): string {
+  let out = ''
+  for (let i = 0; i < length && offset + i < bytes.length; i++) out += String.fromCharCode(bytes[offset + i])
+  return out
+}
+
+function validDimensions(width: number, height: number): ImageDimensions | null {
+  return Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0 ? { width, height } : null
+}
+
+/** Read intrinsic dimensions from the image header without decoding pixels
+ * (PNG, GIF, JPEG, WebP). Returns null when the header is incomplete or the
+ * format is not one of these. */
+export function parseImageDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a &&
+      ascii(bytes, 12, 4) === 'IHDR') {
+    return validDimensions(readU32BE(bytes, 16), readU32BE(bytes, 20))
+  }
+  if (bytes.length >= 10) {
+    const sig = ascii(bytes, 0, 6)
+    if (sig === 'GIF87a' || sig === 'GIF89a') {
+      return validDimensions(bytes[6] | (bytes[7] << 8), bytes[8] | (bytes[9] << 8))
+    }
+  }
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) { offset += 1; continue }
+      let marker = bytes[offset + 1]
+      while (marker === 0xff && offset + 2 < bytes.length) { offset += 1; marker = bytes[offset + 1] }
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { offset += 2; continue }
+      if (marker === 0xd9 || marker === 0xda) break
+      const length = (bytes[offset + 2] << 8) | bytes[offset + 3]
+      if (length < 2) break
+      const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)
+      if (isSof) {
+        if (offset + 9 > bytes.length) break
+        const height = (bytes[offset + 5] << 8) | bytes[offset + 6]
+        const width = (bytes[offset + 7] << 8) | bytes[offset + 8]
+        return validDimensions(width, height)
+      }
+      offset += 2 + length
+    }
+    return null
+  }
+  if (bytes.length >= 16 && ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') {
+    const chunk = ascii(bytes, 12, 4)
+    if (chunk === 'VP8X' && bytes.length >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16))
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16))
+      return validDimensions(width, height)
+    }
+    if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff
+      return validDimensions(width, height)
+    }
+    if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
+      const bits = (bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)) >>> 0
+      return validDimensions(1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff))
+    }
+  }
+  return null
+}
+
+async function readBlobHead(blob: Blob, maxBytes = 262_144): Promise<Uint8Array> {
+  const slice = blob.slice(0, Math.min(blob.size, maxBytes))
+  return new Uint8Array(await slice.arrayBuffer())
+}
+
+function exceedsSourceBudget(dims: ImageDimensions): boolean {
+  return dims.width > MAX_SOURCE_EDGE || dims.height > MAX_SOURCE_EDGE || dims.width * dims.height > MAX_SOURCE_PIXELS
+}
+
+/** Sniff dimensions from a data URL's header prefix without decoding pixels. */
+export function imageDimensionsFromDataUrl(dataUrl: string): ImageDimensions | null {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) return null
+  const start = comma + 1
+  // ~96 KB of binary is enough for JPEG EXIF segments and the headers of the
+  // other formats; only the prefix is decoded.
+  const chars = Math.min(dataUrl.length - start, 131_072)
+  const aligned = chars - (chars % 4)
+  if (aligned <= 0) return null
+  try {
+    const binary = atob(dataUrl.slice(start, start + aligned))
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return parseImageDimensions(bytes)
+  } catch {
+    return null
+  }
+}
+
+/** True unless a data URL's header declares implausibly large pixel dimensions.
+ * Unknown headers pass: all formats produced by this app are sniffable, and a
+ * legacy image must not be dropped just because its metadata is unusual. */
+export function imageFitsReceiveBudget(dataUrl: string): boolean {
+  const dims = imageDimensionsFromDataUrl(dataUrl)
+  if (!dims) return true
+  return dims.width <= MAX_SOURCE_EDGE && dims.height <= MAX_SOURCE_EDGE && dims.width * dims.height <= MAX_RECEIVE_PIXELS
 }
 
 async function blobToBitmap(blob: Blob): Promise<ImageBitmap | HTMLImageElement> {
@@ -73,16 +185,27 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
 // Refuse absurd inputs before the (necessarily full) decode: no legitimate
 // phone photo or screenshot approaches this, and decoding one weapons memory.
 const MAX_INPUT_BYTES = 50_000_000
+// Note: needsImageDownscale used to let small jpeg/webp/gif files through
+// verbatim; the composer now always normalizes through downscaleToDataUrl so
+// EXIF/GPS metadata is stripped and every output has bounded dimensions.
 
 export async function downscaleToDataUrl(blob: Blob): Promise<string> {
   if (!blob.type.startsWith('image/')) throw new Error('That file is not an image. Choose a photo or screenshot instead.')
   if (blob.size > MAX_INPUT_BYTES) throw new Error('That image file is too large. Try a smaller photo or a screenshot crop.')
+  // Reject absurd declared dimensions before decoding (decompression bomb).
+  const declared = parseImageDimensions(await readBlobHead(blob))
+  if (declared && exceedsSourceBudget(declared)) {
+    throw new Error('That image is too large in dimensions. Choose a smaller photo or a screenshot crop.')
+  }
   // Normalize huge dimensions even under the byte budget: a 12MP PNG under
   // 350KB is rare, but a cheap resize saves IndexedDB quota and transfer time.
   const source = await blobToBitmap(blob)
   try {
     const { width, height } = sourceSize(source)
     if (!width || !height) throw new Error('This image could not be prepared to share.')
+    if (exceedsSourceBudget({ width, height })) {
+      throw new Error('That image is too large in dimensions. Choose a smaller photo or a screenshot crop.')
+    }
 
     const canvas = document.createElement('canvas')
     const ctx = canvas.getContext('2d')
@@ -135,10 +258,18 @@ export async function downscaleToDataUrl(blob: Blob): Promise<string> {
  */
 export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
   const blob = dataUrlToBlob(dataUrl)
+  // Check declared dimensions BEFORE decoding: a small compressed bomb must
+  // not be allowed to allocate gigabytes just to be rejected afterwards.
+  const declared = parseImageDimensions(await readBlobHead(blob))
+  if (declared && (declared.width * declared.height > MAX_COPY_PIXELS || exceedsSourceBudget(declared))) {
+    throw new Error('Image is too large to copy as a picture.')
+  }
   const source = await blobToBitmap(blob)
   try {
     const { width, height } = sourceSize(source)
-    if (!width || !height || width * height > MAX_COPY_PIXELS) throw new Error('Image is too large to copy as a picture.')
+    if (!width || !height || width * height > MAX_COPY_PIXELS || exceedsSourceBudget({ width, height })) {
+      throw new Error('Image is too large to copy as a picture.')
+    }
     if (blob.type === 'image/png') {
       // Trust bytes, not the declared MIME: a mislabeled blob handed to the
       // OS as PNG makes the clipboard write fail outright.

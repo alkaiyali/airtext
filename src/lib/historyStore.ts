@@ -1,4 +1,4 @@
-import type { ClipboardEntry } from '../types'
+import { isSafeImageDataUrl, MAX_TEXT_LENGTH, type ClipboardEntry } from '../types'
 import { newId } from './ids'
 
 const DB_NAME = 'airtext'
@@ -7,8 +7,10 @@ const MAX_ENTRIES_PER_ROOM = 100
 const MAX_ENTRIES_TOTAL = 200
 const FALLBACK_KEY = 'airtext-history'
 // The localStorage fallback is bounded by bytes, not just count: 200 max-size
-// images are ~93 MB of base64, far past any localStorage quota.
-const FALLBACK_MAX_CHARS = 4_000_000
+// images are ~93 MB of base64, far past any localStorage quota. 2M chars keeps
+// the snapshot comfortably inside a typical 5 MB (UTF-16) storage quota.
+const FALLBACK_MAX_CHARS = 2_000_000
+const FALLBACK_VERSION = 2
 // A far-future createdAt (buggy/mis-set peer clock) must not pin an entry to
 // the top of history forever.
 const FUTURE_SKEW_MS = 5 * 60_000
@@ -31,8 +33,9 @@ function normalize(entries: ClipboardEntry[]): ClipboardEntry[] {
       typeof entry.id === 'string' && entry.id.length > 0 &&
       typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) &&
       (entry.kind === 'image'
-        ? typeof entry.image === 'string' && entry.image.length > 0
-        : typeof entry.text === 'string' && entry.text.trim().length > 0)
+        ? isSafeImageDataUrl(entry.image) &&
+          (entry.text === undefined || (typeof entry.text === 'string' && entry.text.length <= MAX_TEXT_LENGTH))
+        : typeof entry.text === 'string' && entry.text.trim().length > 0 && entry.text.length <= MAX_TEXT_LENGTH)
     ))
     // Sort/dedupe on RAW timestamps first (clamping collapses distinct
     // future stamps to one value, which would scramble both), then clamp.
@@ -60,46 +63,126 @@ export function visibleEntries(entries: ClipboardEntry[], roomId: string): Clipb
   return normalize(sane(entries).filter((entry) => entry.roomId === roomId))
 }
 
-function fallbackRead(): ClipboardEntry[] {
+// Destructive changes made while IDB is failing, replayed against IDB on the
+// next healthy read. Saves ride in the snapshot's entries and are merged by id
+// rather than replacing the store, so a partial fallback view (a failed read
+// knows nothing about the existing IDB rows) can never wipe unrelated history.
+type FallbackOp =
+  | { op: 'delete'; id: string; roomId: string }
+  | { op: 'clear-room'; roomId: string }
+  | { op: 'clear-all' }
+
+const MAX_FALLBACK_OPS = 300
+
+function saneOps(value: unknown): FallbackOp[] {
+  if (!Array.isArray(value)) return []
+  const ops: FallbackOp[] = []
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue
+    const candidate = raw as Record<string, unknown>
+    if (candidate.op === 'clear-all') ops.push({ op: 'clear-all' })
+    else if (candidate.op === 'clear-room' && typeof candidate.roomId === 'string') {
+      ops.push({ op: 'clear-room', roomId: candidate.roomId })
+    } else if (candidate.op === 'delete' && typeof candidate.id === 'string' && typeof candidate.roomId === 'string') {
+      ops.push({ op: 'delete', id: candidate.id, roomId: candidate.roomId })
+    }
+  }
+  return ops
+}
+
+/** Coalesce an operation into the pending journal: clear-all supersedes
+ * everything before it; a clear-room supersedes deletes in that room; a delete
+ * after a clear-room is unnecessary (the snapshot already omits the entry). */
+function appendOp(ops: FallbackOp[], op?: FallbackOp): FallbackOp[] {
+  if (!op) return ops
+  if (ops.some((existing) => existing.op === 'clear-all')) return [{ op: 'clear-all' }]
+  if (op.op === 'clear-all') return [{ op: 'clear-all' }]
+  if (op.op === 'clear-room') {
+    return [
+      ...ops.filter((existing) => !(existing.op === 'clear-room' && existing.roomId === op.roomId) && !(existing.op === 'delete' && existing.roomId === op.roomId)),
+      op,
+    ].slice(-MAX_FALLBACK_OPS)
+  }
+  if (ops.some((existing) => existing.op === 'clear-room' && existing.roomId === op.roomId)) return ops
+  return [...ops.filter((existing) => !(existing.op === 'delete' && existing.id === op.id)), op].slice(-MAX_FALLBACK_OPS)
+}
+
+/** The fallback snapshot. `pending` means it was written while IndexedDB was
+ * failing and must be reconciled into IDB on the next healthy read. Legacy
+ * plain-array snapshots are stale snapshots from older builds: ignored while
+ * IDB is healthy (see the IDB tests) and still readable when IDB is missing. */
+function fallbackReadRaw(): { entries: ClipboardEntry[]; pending: boolean; ops: FallbackOp[] } {
   try {
     const value = localStorage.getItem(FALLBACK_KEY)
-    return sane(value ? JSON.parse(value) : [])
+    if (!value) return { entries: [], pending: false, ops: [] }
+    const parsed: unknown = JSON.parse(value)
+    if (Array.isArray(parsed)) return { entries: sane(parsed), pending: false, ops: [] }
+    if (
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+      (parsed as { v?: unknown }).v === FALLBACK_VERSION &&
+      Array.isArray((parsed as { entries?: unknown }).entries)
+    ) {
+      return {
+        entries: sane((parsed as { entries: unknown[] }).entries),
+        pending: true,
+        ops: saneOps((parsed as { ops?: unknown }).ops),
+      }
+    }
+    return { entries: [], pending: false, ops: [] }
   } catch {
-    return []
+    return { entries: [], pending: false, ops: [] }
   }
+}
+
+function fallbackRead(): ClipboardEntry[] {
+  return fallbackReadRaw().entries
 }
 
 function removeFallback(): void {
   try { localStorage.removeItem(FALLBACK_KEY) } catch { /* storage blocked */ }
 }
 
-/** Returns false when the write did not land (quota/blocked storage). */
-function fallbackWrite(entries: ClipboardEntry[]): boolean {
-  try {
-    // Newest-first (callers sort before slicing): keep whole entries until
-    // the serialized form would exceed the byte budget.
-    const kept: ClipboardEntry[] = []
-    let chars = 2
-    for (const entry of entries.slice(0, MAX_ENTRIES_TOTAL)) {
-      const size = JSON.stringify(entry).length + 1
-      if (kept.length > 0 && chars + size > FALLBACK_MAX_CHARS) break
-      kept.push(entry)
-      chars += size
+/** Returns false when the write did not land even after trimming (blocked
+ * storage). Newest-first entries: trim oldest to fit the byte budget or quota. */
+function fallbackWrite(entries: ClipboardEntry[], ops: FallbackOp[]): boolean {
+  let keepCount = Math.min(entries.length, MAX_ENTRIES_TOTAL)
+  for (;;) {
+    const snapshot = { v: FALLBACK_VERSION, pending: true, entries: entries.slice(0, keepCount), ops }
+    const serialized = JSON.stringify(snapshot)
+    if (serialized.length > FALLBACK_MAX_CHARS && keepCount > 1) {
+      keepCount = Math.floor(keepCount / 2)
+      continue
     }
-    localStorage.setItem(FALLBACK_KEY, JSON.stringify(kept))
-    return true
-  } catch {
-    return false
+    try {
+      localStorage.setItem(FALLBACK_KEY, serialized)
+      return true
+    } catch {
+      if (keepCount > 1) {
+        keepCount = Math.floor(keepCount / 2)
+        continue
+      }
+      if (keepCount === 1) {
+        keepCount = 0
+        continue
+      }
+      return false
+    }
   }
 }
 
-// One authority rule, deliberately simple: IndexedDB when it works,
-// localStorage when it doesn't. If an IDB operation fails mid-session we
-// latch to the fallback for the rest of the page session (in memory only),
-// so a transient failure stays coherent until reload; a reload re-tries
-// IDB. The accepted cost: entries written only to the fallback during a
-// broken-IDB session are not migrated back — losing the last entry or two
-// to a storage failure beats a meta-state machine for a clipboard toy.
+/** Write the fallback snapshot, appending a destructive operation to any
+ * pending journal from earlier in this broken-IDB session. */
+function writeFallback(entries: ClipboardEntry[], op?: FallbackOp): void {
+  const raw = fallbackReadRaw()
+  const ops = appendOp(raw.pending ? raw.ops : [], op)
+  fallbackWrite(entries, ops)
+}
+
+// One authority rule: IndexedDB when it works, localStorage when it doesn't.
+// If an IDB operation fails mid-session we latch to the fallback for the rest
+// of the page session (in memory only), so a transient failure stays coherent
+// until reload; a reload retries IDB and reconciles the pending fallback
+// snapshot (entries merged by id, destructive ops replayed) before dropping it.
 let idbBroken = false
 
 function idbUsable(): boolean {
@@ -111,28 +194,40 @@ function idbUsable(): boolean {
 let databasePromise: Promise<IDBDatabase> | null = null
 
 function openDatabase(): Promise<IDBDatabase> {
-  databasePromise ??= new Promise<IDBDatabase>((resolve, reject) => {
+  if (databasePromise) return databasePromise
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
+    let abandoned = false
     const request = indexedDB.open(DB_NAME, 1)
     request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
     request.onsuccess = () => {
       const db = request.result
+      if (abandoned) {
+        // onblocked already rejected this attempt; a late open must not leak
+        // a connection or let its handlers clobber a newer databasePromise.
+        db.close()
+        return
+      }
       // Another tab upgrading the schema: step aside and reopen next time.
       db.onversionchange = () => {
         db.close()
-        databasePromise = null
+        if (databasePromise === promise) databasePromise = null
       }
-      db.onclose = () => { databasePromise = null }
+      db.onclose = () => { if (databasePromise === promise) databasePromise = null }
       resolve(db)
     }
     request.onerror = () => reject(request.error)
     // Another connection holds the DB open for a version change: fail so
     // callers fall back instead of hanging the queue forever.
-    request.onblocked = () => reject(new Error('IndexedDB open blocked.'))
+    request.onblocked = () => {
+      abandoned = true
+      reject(new Error('IndexedDB open blocked.'))
+    }
   }).catch((error: unknown) => {
-    databasePromise = null
+    if (databasePromise === promise) databasePromise = null
     throw error
   })
-  return databasePromise
+  databasePromise = promise
+  return promise
 }
 
 async function readAll(): Promise<ClipboardEntry[]> {
@@ -141,11 +236,50 @@ async function readAll(): Promise<ClipboardEntry[]> {
     const db = await openDatabase()
     // new Promise, not Promise.withResolvers: that is ES2024 and missing on
     // Safari < 17.4, where it silently forced the localStorage fallback.
-    return await new Promise<ClipboardEntry[]>((resolve, reject) => {
+    const stored = await new Promise<ClipboardEntry[]>((resolve, reject) => {
       const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll()
       request.onsuccess = () => resolve(sane(request.result))
       request.onerror = () => reject(request.error)
     })
+    // A pending fallback snapshot was written while IDB was failing (clears,
+    // deletes, saves). Reconcile it into IDB before dropping it: replay the
+    // destructive ops in order against the real store, then merge the snapshot
+    // entries by id (so pre-existing unknown IDB rows survive a partial
+    // fallback view, while cleared/deleted ones cannot resurrect).
+    const fallback = fallbackReadRaw()
+    if (!fallback.pending) return stored
+    const pendingEntries = sane(fallback.entries)
+    let reconciled: ClipboardEntry[] = stored
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(STORE_NAME, 'readwrite')
+      const store = transaction.objectStore(STORE_NAME)
+      const request = store.getAll()
+      request.onsuccess = () => {
+        const mergedById = new Map<string, ClipboardEntry>()
+        for (const item of sane(request.result)) mergedById.set(item.id, item)
+        for (const op of fallback.ops) {
+          if (op.op === 'clear-all') mergedById.clear()
+          else if (op.op === 'clear-room') {
+            for (const [id, item] of mergedById) if (item.roomId === op.roomId) mergedById.delete(id)
+          } else {
+            const current = mergedById.get(op.id)
+            if (current && current.roomId === op.roomId) mergedById.delete(op.id)
+          }
+        }
+        for (const entry of pendingEntries) mergedById.set(entry.id, entry)
+        reconciled = [...mergedById.values()]
+          .sort((a, b) => (Number.isFinite(b.createdAt) ? b.createdAt : 0) - (Number.isFinite(a.createdAt) ? a.createdAt : 0))
+          .slice(0, MAX_ENTRIES_TOTAL)
+        store.clear()
+        for (const entry of reconciled) store.put(entry)
+      }
+      request.onerror = () => reject(request.error)
+      transaction.oncomplete = () => resolve()
+      transaction.onerror = () => reject(transaction.error)
+      transaction.onabort = () => reject(transaction.error)
+    })
+    removeFallback()
+    return reconciled
   } catch {
     idbBroken = true
     return fallbackRead()
@@ -157,7 +291,7 @@ async function readAll(): Promise<ClipboardEntry[]> {
 // the phone paid serialization of hundreds of KB (or a few MB) per change.
 // `merged` is the desired end state (and the cap); `put` holds the entries that
 // are new or changed. Stored entries absent from `merged` are pruned.
-async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Promise<void> {
+async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[], op?: FallbackOp): Promise<void> {
   // Global dedupe by id (newest copy wins, incl. cross-room duplicates) and
   // prune by recency across all rooms, not storage order.
   const byId = new Map<string, ClipboardEntry>()
@@ -174,7 +308,7 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
   // Never re-insert an entry the cap just pruned.
   const putKept = put.filter((item) => wanted.has(item.id))
   if (!idbUsable()) {
-    fallbackWrite(next)
+    writeFallback(next, op)
     return
   }
   try {
@@ -199,7 +333,7 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
     removeFallback()
   } catch {
     idbBroken = true
-    fallbackWrite(next)
+    writeFallback(next, op)
   }
 }
 
@@ -266,7 +400,7 @@ export function saveEntry(entry: ClipboardEntry, roomId: string): Promise<Clipbo
 async function deleteEntryImpl(id: string, roomId: string): Promise<ClipboardEntry[]> {
   const all = sane(await readAll())
   const kept = all.filter((item) => !(item.id === id && item.roomId === roomId))
-  await writeChanges([], kept)
+  await writeChanges([], kept, { op: 'delete', id, roomId })
   return visibleEntries(kept, roomId)
 }
 
@@ -278,7 +412,9 @@ export function deleteEntry(id: string, roomId: string): Promise<ClipboardEntry[
 async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
   if (!roomId) {
     if (!idbUsable()) {
-      removeFallback()
+      // Record the clear so a healthy IDB does not resurrect everything on
+      // the next reload; clear-all supersedes any earlier pending journal.
+      fallbackWrite([], [{ op: 'clear-all' }])
       return []
     }
     try {
@@ -292,16 +428,16 @@ async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
       })
       removeFallback()
     } catch {
-      // IDB could not be cleared: latch to the fallback and empty it, so
-      // reads this session stay empty instead of resurrecting IDB entries.
+      // IDB could not be cleared: latch to the fallback, empty reads for this
+      // session, and record the clear for reconciliation on the next reload.
       idbBroken = true
-      fallbackWrite([])
+      fallbackWrite([], [{ op: 'clear-all' }])
     }
     return []
   }
   const all = sane(await readAll())
   const kept = all.filter((item) => item.roomId !== roomId)
-  await writeChanges([], kept)
+  await writeChanges([], kept, { op: 'clear-room', roomId })
   return []
 }
 

@@ -19,6 +19,7 @@ interface HostPairingProps {
 // next, or what went wrong.
 function waitCopy(status: RoomStatus, errorMessage: string): string {
   if (status === 'waiting') return 'Keep this tab open. Next, you’ll compare a match code on both screens.'
+  if (status === 'reconnecting') return errorMessage || 'Connection lost. Reconnecting…'
   if (status === 'error' && errorMessage) return errorMessage
   if (status === 'error' || status === 'disconnected') {
     return 'Couldn’t reach the room. Check your connection, then Retry — or Start over with a new room.'
@@ -33,9 +34,15 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
   const [copyFailed, setCopyFailed] = useState(false)
   const [qrAttempt, setQrAttempt] = useState(0)
   const copiedTimerRef = useRef<number | undefined>(undefined)
+  const headingRef = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => () => {
     if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+  }, [])
+
+  // Entering this screen is a view change: announce its heading.
+  useEffect(() => {
+    headingRef.current?.focus()
   }, [])
 
   useEffect(() => {
@@ -83,7 +90,7 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
   return (
     <section className="screen pairing-shell" aria-labelledby="host-title">
       <ConnectionStatus status={status} device="desktop" onRetry={onRetry} onReset={onReset} />
-      <h1 id="host-title">Scan with your phone</h1>
+      <h1 id="host-title" ref={headingRef} tabIndex={-1}>Scan with your phone</h1>
       <p className="lede">Point your phone&rsquo;s camera at the code. It opens airtext straight into this room.</p>
       <div className="qr-card">
         <div className="qr-frame">
@@ -95,7 +102,7 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
           {copyFailed ? <p className="micro-copy" role="alert">Copying was blocked by the browser — select the code and copy it yourself.</p> : null}
         </div>
       </div>
-      <p className={failed ? 'pairing-wait is-error' : 'pairing-wait'}>
+      <p className={failed ? 'pairing-wait is-error' : 'pairing-wait'} role={failed ? 'alert' : undefined}>
         {waiting && status !== 'waiting' ? <span className="pulse-dot" aria-hidden="true" /> : null}
         {waitCopy(status, errorMessage)}
       </p>
