@@ -336,7 +336,7 @@ code { font-family: var(--font-mono); }
 /* The just-arrived row keeps a wash until the next arrival, so View lands visibly. */
 .history-item.is-new { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .history-item:focus { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
-#history-title:focus { outline: none; }
+#history-title:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
 
 /* A newly arrived item lands with one soft rise; the list never re-animates. */
 @media (prefers-reduced-motion: no-preference) {

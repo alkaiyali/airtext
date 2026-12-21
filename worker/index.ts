@@ -40,10 +40,15 @@ function withSecurityHeaders(response: Response, requestUrl: string): Response {
   const headers = new Headers(response.headers)
   // The Worker's values always win: _headers mirrors these for direct asset
   // serving, and a weaker mirror must never silently override the worker.
+  // Exception: a stricter per-path CSP already on the response (the 404
+  // document's `default-src 'none'`) is kept, never downgraded.
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value)
   }
-  headers.set('Content-Security-Policy', contentSecurityPolicy(requestUrl))
+  const is404 = new URL(requestUrl).pathname.endsWith('/404.html')
+  if (!(is404 && headers.has('Content-Security-Policy'))) {
+    headers.set('Content-Security-Policy', contentSecurityPolicy(requestUrl))
+  }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 
@@ -72,12 +77,16 @@ export function limiterKey(ip: string): string {
  * dotted, hex, or expanded form), else null. */
 function ipv4MappedAddress(ip: string): string | null {
   const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip)
-  if (dotted) return dotted[1]
+  if (dotted) {
+    const octets = dotted[1].split('.').map(Number)
+    return octets.every((octet) => octet >= 0 && octet <= 255) ? octets.join('.') : null
+  }
   // Expand to eight groups, converting a dotted tail to two hex groups.
   const dottedTail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
   let normalized = ip
   if (dottedTail) {
     const [a, b, c, d] = dottedTail.slice(1).map(Number)
+    if (![a, b, c, d].every((octet) => octet <= 255)) return null
     const hi = ((a << 8) | b).toString(16)
     const lo = ((c << 8) | d).toString(16)
     normalized = `${ip.slice(0, dottedTail.index)}${hi}:${lo}`
@@ -87,11 +96,11 @@ function ipv4MappedAddress(ip: string): string | null {
   const tailGroups = normalized.includes('::') && tail ? tail.split(':') : []
   if (headGroups.length + tailGroups.length > 8) return null
   const groups = [...headGroups, ...Array<string>(8 - headGroups.length - tailGroups.length).fill('0'), ...tailGroups]
-  if (groups.length !== 8 || groups.slice(0, 5).some((group) => Number.parseInt(group || '0', 16) !== 0)) return null
+  if (groups.length !== 8 || !groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return null
+  if (groups.slice(0, 5).some((group) => Number.parseInt(group, 16) !== 0)) return null
   if (Number.parseInt(groups[5], 16) !== 0xffff) return null
   const hi = Number.parseInt(groups[6], 16)
   const lo = Number.parseInt(groups[7], 16)
-  if (Number.isNaN(hi) || Number.isNaN(lo)) return null
   return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`
 }
 

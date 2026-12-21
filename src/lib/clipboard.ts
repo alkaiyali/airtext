@@ -28,6 +28,9 @@ export async function copyEntry(entry: ClipboardEntry): Promise<ClipboardResult>
         // Hand the ClipboardItem a promise so the write starts inside the
         // tap's transient activation instead of after a slow decode.
         const pngPromise = dataUrlToPngBlob(entry.image)
+        // If the write rejects before consuming the promise and the decode
+        // later fails, an unhandled rejection would otherwise escape.
+        void pngPromise.catch(() => undefined)
         let item: ClipboardItem
         try {
           item = new ClipboardItem({ 'image/png': pngPromise })

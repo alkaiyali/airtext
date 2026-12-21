@@ -180,6 +180,17 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
     setScanAttempt((attempt) => attempt + 1)
   }
 
+  function dismissPendingJoin(): void {
+    // Accepting (or declining) stopped the camera; declining must restart
+    // it, or the user is stranded on a black preview being told to look
+    // for a code.
+    setPendingJoin(null)
+    setAccepted(false)
+    setCameraReady(false)
+    setCameraWanted(true)
+    setScanAttempt((attempt) => attempt + 1)
+  }
+
   function confirmPendingJoin(): void {
     if (!pendingJoin) return
     lastJoinedRef.current = pendingJoin.code
@@ -257,7 +268,7 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
                 </p>
                 <div className="heading-actions" style={{ marginTop: 12 }}>
                   <button className="primary-button" type="button" onClick={confirmPendingJoin}>Join that room</button>
-                  <button className="secondary-button" type="button" onClick={() => setPendingJoin(null)}>Not this code</button>
+                  <button className="secondary-button" type="button" onClick={dismissPendingJoin}>Not this code</button>
                 </div>
               </div>
             ) : (

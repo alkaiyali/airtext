@@ -44,17 +44,22 @@ function loadSavedRoom(): SavedRoom | null {
     const raw = localStorage.getItem(ROOM_KEY)
     if (!raw) return null
     const saved = JSON.parse(raw) as SavedRoom
-    const code = typeof saved.code === 'string' ? saved.code.toUpperCase() : ''
+    const code = typeof saved.code === 'string' ? saved.code.toUpperCase().replace(/[^A-Z0-9]/g, '') : ''
     // A missing/non-numeric ts made the expiry comparison NaN (never
     // expires); an implausible code stranded the pairing screen on a dead
-    // Retry. Validate the whole shape or discard.
+    // Retry. Validate the whole shape or discard. A modestly future ts is
+    // a skewed clock at save time, not corruption: clamp it to now so the
+    // session stays recoverable instead of being silently discarded.
     if (!/^[A-Z0-9]{8}$/.test(code) || (saved.device !== 'desktop' && saved.device !== 'phone')) return null
-    if (typeof saved.ts !== 'number' || !Number.isFinite(saved.ts) || saved.ts > Date.now() + 60_000) return null
-    if (Date.now() - saved.ts > ROOM_MAX_AGE_MS) {
+    if (typeof saved.ts !== 'number' || !Number.isFinite(saved.ts)) return null
+    const now = Date.now()
+    const ts = saved.ts > now ? (saved.ts - now > 24 * 60 * 60 * 1000 ? null : now) : saved.ts
+    if (ts === null) return null
+    if (now - ts > ROOM_MAX_AGE_MS) {
       localStorage.removeItem(ROOM_KEY)
       return null
     }
-    return { ...saved, code }
+    return { ...saved, code, ts }
   } catch {
     return null
   }
@@ -165,6 +170,7 @@ function App() {
   const [unread, setUnread] = useState(0)
   const [tabHidden, setTabHidden] = useState(() => (typeof document !== 'undefined' ? document.hidden : false))
   const [historyQuery, setHistoryQuery] = useState('')
+  const [boundaryNonce, setBoundaryNonce] = useState(0)
   const arrivalTimerRef = useRef<number | undefined>(undefined)
   const arrivalCopyTimerRef = useRef<number | undefined>(undefined)
   const arrivalCopySeqRef = useRef(0)
@@ -232,6 +238,9 @@ function App() {
     if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
     arrivalCopyTimerRef.current = undefined
     arrivalCopySeqRef.current += 1
+    // Unhook interaction state with the toast: a stale hold would reschedule
+    // every future arrival's timer forever.
+    arrivalHoldRef.current = false
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
@@ -279,6 +288,7 @@ function App() {
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
+    arrivalHoldRef.current = false
     setHistoryQuery('')
     const nextClient = new RoomClient(parsed, nextDevice, undefined, resumeTokenFor(parsed, nextDevice))
     clientRef.current = nextClient
@@ -312,6 +322,8 @@ function App() {
         // while hidden; vibration covers the phone-in-pocket case.
         setLastArrival(entry)
         setArrivalCopied(false)
+        // Invalidate any copy still in flight for the previous toast.
+        arrivalCopySeqRef.current += 1
         if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
         armArrivalTimer(entry.id)
         // Activity keeps a saved room rejoinsble past the client-side expiry.
@@ -430,10 +442,12 @@ function App() {
     if (arrivalCopyTimerRef.current !== undefined) window.clearTimeout(arrivalCopyTimerRef.current)
     arrivalCopyTimerRef.current = undefined
     arrivalCopySeqRef.current += 1
+    arrivalHoldRef.current = false
     setLastArrival(null)
     setArrivalCopied(false)
     setUnread(0)
     setHistoryQuery('')
+    setBoundaryNonce((nonce) => nonce + 1)
     clearSavedRoom()
     if (window.location.search || window.location.hash) window.history.replaceState({}, '', window.location.pathname)
   }
@@ -598,6 +612,12 @@ function App() {
           </div>
           <label className="switch"><input type="checkbox" checked={autoCopy} onChange={toggleAutoCopy} /><span>Auto-copy incoming</span></label>
         </div>
+        {status === 'error' || status === 'disconnected' ? (
+          <p className="join-hint" role="alert">
+            This connection can&rsquo;t recover on its own. Your draft below is kept while you decide.
+            <button className="text-button" type="button" onClick={reset}>Start over with a new room</button>
+          </p>
+        ) : null}
         {matchCode && !matchConfirmed ? (
           <section className="verify-card" aria-labelledby="verify-title">
             <div>
@@ -664,7 +684,7 @@ function App() {
         <span className="wordmark">airtext<span aria-hidden="true">·</span></span>
         <div className="app-header-actions">{themeButton()}</div>
       </header>
-      <PairingBoundary key={device ?? 'chooser'} onReset={reset}>
+      <PairingBoundary key={`${device ?? 'chooser'}-${boundaryNonce}`} onReset={reset}>
         <Suspense fallback={<p className="lede screen">Loading…</p>}>
           {device === null
             ? <ModeChooser preferred={preferred} onChoose={(next) => { if (next === 'desktop') startHosting(); else setDevice(next) }} />

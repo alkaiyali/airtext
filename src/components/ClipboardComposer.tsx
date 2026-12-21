@@ -67,9 +67,17 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
   // pick, and drop can all race; first finisher must not clear the flag (and
   // win) while a later attach is still preparing.
   const attachBusyRef = useRef(false)
+  const sentTimerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => {
+    if (sentTimerRef.current !== undefined) window.clearTimeout(sentTimerRef.current)
+  }, [])
 
   async function attachBlob(blob: Blob): Promise<void> {
-    if (attachBusyRef.current) return
+    if (attachBusyRef.current) {
+      setMessage('Please wait for the current image to finish preparing.')
+      return
+    }
     if (!blob.type.startsWith('image/')) {
       setMessage('That file is not an image. Choose a photo or screenshot instead.')
       return
@@ -96,11 +104,12 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     }
   }
 
-  // Dropping a file anywhere must never navigate the browser away from the
+  // Dropping a FILE anywhere must never navigate the browser away from the
   // room (the default drop loads the file and loses the draft + socket).
+  // Text/link drops keep their native behavior (insert into the textarea).
   useEffect(() => {
     function prevent(event: DragEvent): void {
-      event.preventDefault()
+      if (event.dataTransfer?.types.includes('Files')) event.preventDefault()
     }
     window.addEventListener('dragover', prevent)
     window.addEventListener('drop', prevent)
@@ -142,12 +151,16 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
       const pastedText = await navigator.clipboard.readText()
       // Programmatic updates bypass the textarea's maxLength. Insert at the
       // cursor like a native paste instead of replacing the whole draft.
+      // Re-read the LIVE textarea value/selection: the user may have typed
+      // while the async clipboard read was in flight, and splicing by stale
+      // closure indices would corrupt the new text.
       const element = textareaRef.current
-      const start = element?.selectionStart ?? text.length
-      const end = element?.selectionEnd ?? text.length
-      const room = Math.max(0, MAX_TEXT_LENGTH - (text.length - (end - start)))
+      const currentText = element?.value ?? text
+      const start = element?.selectionStart ?? currentText.length
+      const end = element?.selectionEnd ?? currentText.length
+      const room = Math.max(0, MAX_TEXT_LENGTH - (currentText.length - (end - start)))
       const inserted = sliceForLimit(pastedText, room)
-      const next = text.slice(0, start) + inserted + text.slice(end)
+      const next = currentText.slice(0, start) + inserted + currentText.slice(end)
       setText(next)
       const truncated = inserted.length < pastedText.length
       setMessage(truncated ? 'Pasted text was truncated to the 100,000-character limit.' : 'Pasted from this device.')
@@ -209,7 +222,7 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
     // Combined-budget precheck: max text + max image each fit their own
     // limits but can exceed the sealed frame together. Fail here with
     // guidance instead of an opaque error after the fact.
-    const estimated = Math.ceil(new TextEncoder().encode(JSON.stringify({ text, image: image || undefined })).length * 4 / 3) + 128
+    const estimated = Math.ceil(new TextEncoder().encode(JSON.stringify({ text, image: image || undefined })).length * 4 / 3) + 260
     if (estimated > MAX_SEALED_LENGTH) {
       setMessage('That text and image together are too large to share in one piece. Send them separately, or trim the text.')
       return
@@ -226,6 +239,12 @@ export function ClipboardComposer({ onShare, canShare = true, notice = '', block
       setText((current) => (current === submittedText ? '' : current))
       setImage((current) => (current === submittedImage ? '' : current))
       setMessage('Sent to your other device.')
+      // Expire the confirmation so a later relay notice (e.g. a resend
+      // throttle) is not masked by it indefinitely.
+      if (sentTimerRef.current !== undefined) window.clearTimeout(sentTimerRef.current)
+      sentTimerRef.current = window.setTimeout(() => {
+        setMessage((current) => (current === 'Sent to your other device.' ? '' : current))
+      }, 4000)
       if (hadSubmitFocus) {
         // The focused Share button disables on empty text and would drop
         // focus to <body>; continue in the textarea instead.

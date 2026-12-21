@@ -26,6 +26,7 @@ export default tseslint.config(
         localStorage: 'readonly',
         fetch: 'readonly',
         console: 'readonly',
+        Response: 'readonly',
         URL: 'readonly',
         Promise: 'readonly',
         Set: 'readonly',

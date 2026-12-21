@@ -7,12 +7,21 @@ self.addEventListener('install', (event) => {
       await cache.addAll(CORE_ASSETS)
       // The hashed JS/CSS (and lazy pairing chunks) cannot be listed here —
       // their names change every build. Discover them from the served
-      // index.html so a first visit genuinely precaches the offline shell
-      // instead of relying on incidental HTTP-cache retention.
+      // index.html, then follow one hop into the entry JS (lazy chunks are
+      // referenced from there, not from the HTML), so a first visit genuinely
+      // precaches the offline shell instead of relying on incidental
+      // HTTP-cache retention.
       try {
-        const html = await (await fetch('/')).text()
+        const html = await (await fetch('/', { cache: 'no-cache' })).text()
         const assets = new Set()
         for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) assets.add(match[1])
+        const entryJs = [...assets].filter((asset) => asset.endsWith('.js'))
+        for (const asset of entryJs) {
+          try {
+            const js = await (await fetch(asset)).text()
+            for (const match of js.matchAll(/\/assets\/[A-Za-z0-9_-]+\.js/g)) assets.add(match[0])
+          } catch { /* one hop is best-effort */ }
+        }
         await Promise.allSettled([...assets].map((asset) => cache.add(asset)))
       } catch { /* offline install: core assets only */ }
     }).then(() => self.skipWaiting()),
@@ -46,6 +55,17 @@ self.addEventListener('fetch', (event) => {
         caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined)
       }
       return response
-    }).catch(() => (request.mode === 'navigate' ? caches.match('/') : caches.match(request))),
+    }).catch(async () => {
+      const exact = await caches.match(request)
+      if (exact) return exact
+      // Navigations (including ?join= invite landings) degrade to the cached
+      // shell rather than a browser error page — but never resolve undefined
+      // when even the shell is missing.
+      if (request.mode === 'navigate') {
+        const shell = await caches.match('/')
+        if (shell) return shell
+      }
+      return Response.error()
+    }),
   )
 })

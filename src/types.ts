@@ -182,8 +182,10 @@ export function isClientMessage(value: unknown): value is ClientMessage {
 const SAFE_IMAGE_DATA_URL = /^data:image\/(?:webp|jpeg|png|gif);base64,[A-Za-z0-9+/]+=*$/
 
 // 350 KB of binary is ~466,668 base64 chars plus the data: prefix. Receivers
-// enforce the advertised budget instead of trusting the sender's compressor.
-const MAX_IMAGE_DATA_URL_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 64
+// enforce a bounded budget instead of trusting the sender's compressor; the
+// bound allows 400 KB of binary so images from the older pipeline (which
+// could emit up to ~385 KB) still render instead of being stripped.
+const MAX_IMAGE_DATA_URL_LENGTH = Math.ceil((400_000 * 4) / 3) + 64
 
 export function isSafeImageDataUrl(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_IMAGE_DATA_URL_LENGTH && SAFE_IMAGE_DATA_URL.test(value)

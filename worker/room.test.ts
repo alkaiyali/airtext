@@ -177,7 +177,7 @@ describe('device replacement', () => {
     const old = fakeSocket()
     const fresh = fakeSocket()
     await say(room, old, { type: 'hello', version: 1, device: 'phone', resume: 'old-tab' })
-    vi.advanceTimersByTime(31_000)
+    vi.advanceTimersByTime(181_000)
     await say(room, fresh, { type: 'hello', version: 1, device: 'phone', resume: 'new-tab' })
     expect(old.closedWith).toBe('replaced')
     expect(fresh.closedWith).toBe('')
@@ -216,11 +216,12 @@ describe('alarms', () => {
     const desktop = fakeSocket()
     await say(room, desktop, { type: 'hello', version: 1, device: 'desktop' })
     await room.alarm()
-    // Identified sockets get one wake at the stale horizon (30s), not the
-    // 10s hello cadence — without it a dead-but-identified peer wedges forever.
+    // Identified sockets get one wake at the stale horizon (180s — long
+    // enough for browser-throttled background timers), not the 10s hello
+    // cadence — without it a dead-but-identified peer wedges forever.
     expect(alarms).toHaveLength(1)
-    expect(alarms[0] - Date.now()).toBeGreaterThan(20_000)
-    expect(alarms[0] - Date.now()).toBeLessThanOrEqual(31_000)
+    expect(alarms[0] - Date.now()).toBeGreaterThan(170_000)
+    expect(alarms[0] - Date.now()).toBeLessThanOrEqual(181_000)
 
     await room.webSocketClose(desktop as unknown as WebSocket)
     expect(alarms).toHaveLength(2)

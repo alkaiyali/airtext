@@ -35,11 +35,8 @@ function normalize(entries: ClipboardEntry[]): ClipboardEntry[] {
         ? typeof entry.image === 'string' && entry.image.length > 0
         : typeof entry.text === 'string' && entry.text.trim().length > 0)
     ))
-    .map((entry) => ({
-      ...entry,
-      text: typeof entry.text === 'string' ? entry.text : '',
-      createdAt: Math.min(entry.createdAt, now + FUTURE_SKEW_MS),
-    }))
+    // Sort/dedupe on RAW timestamps first (clamping collapses distinct
+    // future stamps to one value, which would scramble both), then clamp.
     .sort((a, b) => b.createdAt - a.createdAt)
     .filter((entry) => {
       // Dedupe by stable id: the same text shared twice is two entries with
@@ -48,6 +45,12 @@ function normalize(entries: ClipboardEntry[]): ClipboardEntry[] {
       seen.add(entry.id)
       return true
     })
+    .map((entry) => ({
+      ...entry,
+      text: typeof entry.text === 'string' ? entry.text : '',
+      createdAt: Math.min(entry.createdAt, now + FUTURE_SKEW_MS),
+    }))
+    .sort((a, b) => b.createdAt - a.createdAt)
     .slice(0, MAX_ENTRIES_PER_ROOM)
 }
 
@@ -71,7 +74,9 @@ function removeFallback(): void {
   try { localStorage.removeItem(FALLBACK_KEY) } catch { /* storage blocked */ }
 }
 
-function fallbackWrite(entries: ClipboardEntry[]): void {
+/** Returns false when the write did not land (quota/blocked storage) so
+ * callers never bump the authority meta for a snapshot that was not saved. */
+function fallbackWrite(entries: ClipboardEntry[]): boolean {
   try {
     // Newest-first (callers sort before slicing): keep whole entries until
     // the serialized form would exceed the byte budget.
@@ -84,7 +89,10 @@ function fallbackWrite(entries: ClipboardEntry[]): void {
       chars += size
     }
     localStorage.setItem(FALLBACK_KEY, JSON.stringify(kept))
-  } catch { /* quota exceeded: keep in-memory state */ }
+    return true
+  } catch {
+    return false
+  }
 }
 
 // Two stores, one authority: whichever was written last wins. A failed
@@ -107,12 +115,19 @@ function storeMeta(): StoreMeta {
   return { fallback: 0, idb: 0 }
 }
 
-function markStored(which: 'fallback' | 'idb'): void {
+function markStored(which: 'fallback' | 'idb'): boolean {
   try {
     const meta = storeMeta()
     const ts = Math.max(Date.now(), meta.fallback + 1, meta.idb + 1)
     localStorage.setItem(FALLBACK_META_KEY, JSON.stringify({ ...meta, [which]: ts }))
-  } catch { /* storage blocked */ }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function resetMeta(): void {
+  try { localStorage.removeItem(FALLBACK_META_KEY) } catch { /* storage blocked */ }
 }
 
 function fallbackIsNewer(): boolean {
@@ -173,23 +188,34 @@ async function readAll(): Promise<ClipboardEntry[]> {
 // `merged` is the desired end state (and the cap); `put` holds the entries that
 // are new or changed. Stored entries absent from `merged` are pruned.
 async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Promise<void> {
-  // Global prune by recency across all rooms, not storage order.
-  const next = [...sane(merged)]
+  // Global dedupe by id (newest copy wins, incl. cross-room duplicates) and
+  // prune by recency across all rooms, not storage order.
+  const byId = new Map<string, ClipboardEntry>()
+  for (const item of sane(merged)) {
+    const existing = byId.get(item.id)
+    if (!existing || (Number.isFinite(item.createdAt) ? item.createdAt : 0) >= (Number.isFinite(existing.createdAt) ? existing.createdAt : 0)) {
+      byId.set(item.id, item)
+    }
+  }
+  const next = [...byId.values()]
     .sort((a, b) => (Number.isFinite(b.createdAt) ? b.createdAt : 0) - (Number.isFinite(a.createdAt) ? a.createdAt : 0))
     .slice(0, MAX_ENTRIES_TOTAL)
+  const wanted = new Set(next.map((item) => item.id))
+  // Never re-insert an entry the cap just pruned.
+  const putKept = put.filter((item) => wanted.has(item.id))
   if (!('indexedDB' in window)) {
-    fallbackWrite(next)
-    markStored('fallback')
+    if (fallbackWrite(next)) markStored('fallback')
     return
   }
-  if (fallbackIsNewer()) {
-    fallbackWrite(next)
-    markStored('fallback')
-    return
-  }
+  // Always try IDB first — even when the fallback is currently newer — so a
+  // transient IDB failure recovers on the next write instead of latching
+  // the user onto the small localStorage store forever. `next` was computed
+  // from the authoritative read, so a successful IDB write here is a safe
+  // migration back — migrating means putting every entry, not just the
+  // changed one, before the fallback snapshot is dropped.
+  const migrateAll = fallbackIsNewer() ? next : putKept
   try {
     const db = await openDatabase()
-    const wanted = new Set(next.map((item) => item.id))
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, 'readwrite')
       const store = transaction.objectStore(STORE_NAME)
@@ -198,20 +224,18 @@ async function writeChanges(put: ClipboardEntry[], merged: ClipboardEntry[]): Pr
         for (const key of keys.result) {
           if (!wanted.has(String(key))) store.delete(key)
         }
-        put.forEach((item) => store.put(item))
+        migrateAll.forEach((item) => store.put(item))
       }
       keys.onerror = () => reject(keys.error)
       transaction.oncomplete = () => resolve()
       transaction.onerror = () => reject(transaction.error)
       transaction.onabort = () => reject(transaction.error)
     })
-    markStored('idb')
-    // IDB is authoritative again: drop any stale fallback snapshot so it
-    // can never be read back as truth.
-    removeFallback()
+    // Only drop the fallback snapshot once the IDB marker actually landed;
+    // otherwise the meta may still point at a snapshot we just deleted.
+    if (markStored('idb')) removeFallback()
   } catch {
-    fallbackWrite(next)
-    markStored('fallback')
+    if (fallbackWrite(next)) markStored('fallback')
   }
 }
 
@@ -261,8 +285,11 @@ async function saveEntryImpl(entry: ClipboardEntry, roomId: string): Promise<Cli
   // (a blank payload would otherwise be stored but never shown), and only if
   // it is not an older replay of an id already stored with newer content.
   const existing = all.find((item) => item.id === stamped.id)
-  const put = mine.some((item) => item.id === stamped.id) && (!existing || stamped.createdAt >= (existing.createdAt ?? 0))
-    ? [stamped]
+  // Put the NORMALIZED copy (future-clamped) so the IDB branch persists the
+  // same data the fallback branch would — never the raw stamped entry.
+  const mineCopy = mine.find((item) => item.id === stamped.id)
+  const put = mineCopy && (!existing || stamped.createdAt >= (existing.createdAt ?? 0))
+    ? [mineCopy]
     : []
   await writeChanges(put, [...mine, ...others])
   return mine
@@ -286,9 +313,9 @@ export function deleteEntry(id: string, roomId: string): Promise<ClipboardEntry[
 /** Clears only the given room when provided; clears everything for legacy callers. */
 async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
   if (!roomId) {
-    removeFallback()
-    try { localStorage.removeItem(FALLBACK_META_KEY) } catch { /* storage blocked */ }
     if (!('indexedDB' in window)) {
+      removeFallback()
+      resetMeta()
       return []
     }
     try {
@@ -300,9 +327,14 @@ async function clearHistoryImpl(roomId?: string): Promise<ClipboardEntry[]> {
         transaction.onerror = () => reject(transaction.error)
         transaction.onabort = () => reject(transaction.error)
       })
-      markStored('idb')
+      // Only once IDB is actually empty: drop the fallback snapshot and
+      // re-point authority at IDB. Deleting them first would resurrect the
+      // IDB copy we just failed to clear (meta would say IDB is truth).
+      if (markStored('idb')) removeFallback()
     } catch {
-      removeFallback()
+      // IDB could not be cleared: the empty fallback becomes authority so
+      // reads stay empty instead of resurrecting the uncleared IDB copy.
+      if (fallbackWrite([])) markStored('fallback')
     }
     return []
   }

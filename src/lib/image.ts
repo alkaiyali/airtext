@@ -72,7 +72,7 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
  */
 // Refuse absurd inputs before the (necessarily full) decode: no legitimate
 // phone photo or screenshot approaches this, and decoding one weapons memory.
-const MAX_INPUT_BYTES = 30_000_000
+const MAX_INPUT_BYTES = 50_000_000
 
 export async function downscaleToDataUrl(blob: Blob): Promise<string> {
   if (!blob.type.startsWith('image/')) throw new Error('That file is not an image. Choose a photo or screenshot instead.')
@@ -92,10 +92,16 @@ export async function downscaleToDataUrl(blob: Blob): Promise<string> {
     // accepted in exchange for fitting the room budget. If the largest size
     // still overflows at every quality, shrink the canvas instead of
     // returning an oversized "compressed" file or giving up.
+    const seenDimensions = new Set<string>()
     for (const maxEdge of [MAX_DIMENSION, 1200, 800, 400]) {
       const scale = Math.min(1, maxEdge / Math.max(width, height))
       const targetWidth = Math.max(1, Math.round(width * scale))
       const targetHeight = Math.max(1, Math.round(height * scale))
+      // Small images hit the same dimensions at every step (scale caps at 1):
+      // re-encoding identical canvases would multiply the work for nothing.
+      const dimensionKey = `${targetWidth}x${targetHeight}`
+      if (seenDimensions.has(dimensionKey)) continue
+      seenDimensions.add(dimensionKey)
       canvas.width = targetWidth
       canvas.height = targetHeight
       for (const type of ['image/webp', 'image/jpeg']) {
