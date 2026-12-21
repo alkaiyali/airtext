@@ -177,9 +177,11 @@ export class RoomClient {
   private readonly pendingIncoming = new Map<string, { item: IncomingItem; peerKey: string; trackSeq: boolean; order: number }>()
   // Clear-history controls from a not-yet-confirmed peer, applied on confirm.
   private readonly pendingClears = new Map<string, { id: string; peerKey: string; order: number }>()
-  /** Arrival order shared by pending items and clears, so confirmation applies
-   * them in the order the peer sent them (clear then item keeps the item). */
-  private pendingOrder = 0
+  /** Wire-arrival counter captured synchronously in the socket listener, before
+   * any async decrypt: pending items/clears and clear-vs-decrypt races are
+   * ordered by arrival, not by which crypto operation finished first. */
+  private inboundCounter = 0
+  private lastTrustedClearArrival = 0
   constructor(
     private readonly code: string,
     private readonly device: DeviceKind,
@@ -356,9 +358,17 @@ export class RoomClient {
       void this.sendIntroduction()
     })
 
+    // Process frames strictly in wire order: clear-history vs a large
+    // clipboard item must be applied in arrival order, not whichever async
+    // decrypt finishes first.
+    let inbound: Promise<void> = Promise.resolve()
     socket.addEventListener('message', (event) => {
       if (socket !== this.socket) return
-      void this.onMessage(event.data as string)
+      const arrival = ++this.inboundCounter
+      const data = event.data as string
+      inbound = inbound
+        .then(() => (socket === this.socket && socket.readyState === WebSocket.OPEN ? this.onMessage(data, arrival) : undefined))
+        .catch(() => undefined)
     })
 
     socket.addEventListener('close', () => {
@@ -490,10 +500,12 @@ export class RoomClient {
         // The reconnecting side marked itself unsecure when its socket dropped
         // and needs our reply confirmation bound to both nonces.
         await this.sendExchangeReply(session, message.publicKey, seen, message.nonce)
+        this.armHandshakeRetry()
       } else if (verified && message.nonce && this.repliedToPeerNonce !== message.nonce) {
         // The peer proved it saw our nonce; answer once with proof we saw
         // theirs, so a reconnect converges mutually without ping-ponging.
         await this.sendExchangeReply(session, message.publicKey, seen, message.nonce)
+        this.armHandshakeRetry()
       }
       return
     }
@@ -544,6 +556,7 @@ export class RoomClient {
         }
       } catch { /* fail closed */ }
     }
+    if (seen === this.exchangeSeq && !this.manuallyClosed) this.armHandshakeRetry()
   }
 
   private ensureOwnNonce(): string {
@@ -592,6 +605,7 @@ export class RoomClient {
     if (this.secure || !this.session) return
     this.secure = true
     this.clearHandshakeRetry()
+    this.handshakeRetryAttempts = 0
     this.clearHealthyTimer()
     this.reconnectAttempts = 0
     this.emit({ type: 'secure', fingerprint: this.session.verifyCode })
@@ -692,7 +706,8 @@ export class RoomClient {
     this.confirmedPeerKey = null
     this.pendingIncoming.clear()
     this.pendingClears.clear()
-    this.pendingOrder = 0
+    this.inboundCounter = 0
+    this.lastTrustedClearArrival = 0
     this.exchangeSeq += 1
   }
 
@@ -725,12 +740,23 @@ export class RoomClient {
     this.handshakeRetryTimer = window.setTimeout(() => {
       this.handshakeRetryTimer = undefined
       if (this.manuallyClosed || this.socket !== socket || socket?.readyState !== WebSocket.OPEN) return
-      if (this.secure || this.helloSocket !== socket) return
+      if (this.secure || this.helloSocket !== socket || !this.session || !this.peerPublicKey) return
       void this.sendIntroduction()
+      // Keep retrying (bounded) until markSecure clears the timer; this covers
+      // a peer whose reply was throttled without us ever seeing its error.
+      if (!this.secure) this.scheduleHandshakeRetry()
     }, delay)
   }
 
-  private async onMessage(raw: string): Promise<void> {
+  /** Arm the bounded handshake retry whenever the channel is accepted but
+   * still unsecure, so a lost/throttled offer or reply on either side cannot
+   * wedge the pair forever. */
+  private armHandshakeRetry(): void {
+    if (this.secure || !this.session || !this.peerPublicKey || this.helloSocket !== this.socket) return
+    this.scheduleHandshakeRetry()
+  }
+
+  private async onMessage(raw: string, arrival: number): Promise<void> {
     // Any frame from the relay proves the socket is alive, valid or not —
     // record it even if the frame turns out unparseable below.
     this.lastPongAt = Date.now()
@@ -776,6 +802,7 @@ export class RoomClient {
           if (message.type === 'peer-joined' && !this.secure && this.session && this.peerPublicKey && this.socket?.readyState === WebSocket.OPEN) {
             void this.sendIntroduction()
           }
+          this.armHandshakeRetry()
         } else {
           // Nobody else is present: invalidate in-flight handshakes and the
           // socket nonce, so a confirmation captured while the peer was here
@@ -887,13 +914,16 @@ export class RoomClient {
           // order with any held items) and apply it when they confirm the
           // match code, instead of silently losing it.
           this.pendingClears.delete(id)
-          this.pendingClears.set(id, { id, peerKey: opened.peerKey, order: ++this.pendingOrder })
+          this.pendingClears.set(id, { id, peerKey: opened.peerKey, order: arrival })
           if (this.pendingClears.size > MAX_PENDING_INCOMING) this.pendingClears.delete(this.pendingClears.keys().next().value!)
           return
         }
         // The peer cleared the history: drop anything we still have queued
         // to send or resend, or an in-flight/retried item would resurrect in
-        // the cleared history on the next re-secure.
+        // the cleared history on the next re-secure. Also remember this
+        // clear's arrival so an item that arrived earlier but finishes
+        // decrypting later is dropped instead of landing after the clear.
+        this.lastTrustedClearArrival = Math.max(this.lastTrustedClearArrival, arrival)
         this.shareGen += 1
         this.outbox.clear()
         this.clearResend()
@@ -916,6 +946,9 @@ export class RoomClient {
         }
         const opened = await this.openSealed(message.sealed, 'clipboard-item')
         if (opened === null) return
+        // A trusted clear that arrived after this item already applied while
+        // the decrypt was in flight: the item predates the clear, drop it.
+        if (arrival < this.lastTrustedClearArrival) return
         let inner: Record<string, unknown>
         try {
           const parsed: unknown = JSON.parse(opened.plaintext)
@@ -960,7 +993,7 @@ export class RoomClient {
           // it until they do, so an unverified peer cannot write history,
           // toasts, or the clipboard. Seq accounting waits until delivery.
           this.pendingIncoming.delete(id)
-          this.pendingIncoming.set(id, { item, peerKey: opened.peerKey, trackSeq: opened.current, order: ++this.pendingOrder })
+          this.pendingIncoming.set(id, { item, peerKey: opened.peerKey, trackSeq: opened.current, order: arrival })
           if (this.pendingIncoming.size > MAX_PENDING_INCOMING) this.pendingIncoming.delete(this.pendingIncoming.keys().next().value!)
           return
         }

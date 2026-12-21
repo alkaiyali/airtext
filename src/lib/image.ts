@@ -49,7 +49,9 @@ export function parseImageDimensions(bytes: Uint8Array): ImageDimensions | null 
   }
   if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
     let offset = 2
-    while (offset + 4 <= bytes.length) {
+    let steps = 0
+    while (offset + 4 <= bytes.length && steps < 200_000) {
+      steps += 1
       if (bytes[offset] !== 0xff) { offset += 1; continue }
       let marker = bytes[offset + 1]
       while (marker === 0xff && offset + 2 < bytes.length) { offset += 1; marker = bytes[offset + 1] }
@@ -113,19 +115,24 @@ export function imageDimensionsFromDataUrl(dataUrl: string): ImageDimensions | n
   if (comma < 0) return null
   const start = comma + 1
   const payloadLength = dataUrl.length - start
-  const prefixLength = Math.min(payloadLength, 131_072)
-  const aligned = prefixLength - (prefixLength % 4)
-  if (aligned <= 0) return null
-  try {
-    const prefix = parseImageDimensions(decodeBase64(atob(dataUrl.slice(start, start + aligned))))
-    if (prefix) return prefix
+  // Normal app-produced images declare dimensions in the first few dozen
+  // bytes; only fall back to larger/full decodes when that tiny head has no
+  // header (e.g. a JPEG padded with large EXIF/ICC metadata).
+  let previous = 0
+  for (const limit of [512, 131_072, payloadLength]) {
+    const chars = Math.min(payloadLength, limit)
+    const aligned = chars - (chars % 4)
+    if (aligned <= previous) continue
+    previous = aligned
+    try {
+      const dims = parseImageDimensions(decodeBase64(atob(dataUrl.slice(start, start + aligned))))
+      if (dims) return dims
+    } catch {
+      return null
+    }
     if (aligned >= payloadLength) return null
-    // Padded JPEG fallback: safe image data URLs are length-bounded by
-    // isSafeImageDataUrl, so decoding the full payload is bounded too.
-    return parseImageDimensions(decodeBase64(atob(dataUrl.slice(start))))
-  } catch {
-    return null
   }
+  return null
 }
 
 /** Dimensions of a user-supplied blob before decoding it. PNG/GIF/WebP headers
@@ -137,7 +144,9 @@ async function readBlobDimensions(blob: Blob): Promise<ImageDimensions | null> {
   if (fast) return fast
   if (head.length < 4 || head[0] !== 0xff || head[1] !== 0xd8) return null
   let offset = 2
-  while (offset + 4 <= blob.size) {
+  let steps = 0
+  while (offset + 4 <= blob.size && steps < 2_048) {
+    steps += 1
     const header = new Uint8Array(await blob.slice(offset, offset + 9).arrayBuffer())
     if (header.length < 4) return null
     if (header[0] !== 0xff) { offset += 1; continue }
@@ -154,6 +163,11 @@ async function readBlobDimensions(blob: Blob): Promise<ImageDimensions | null> {
       return validDimensions((header[7] << 8) | header[8], (header[5] << 8) | header[6])
     }
     offset += 2 + length
+  }
+  // Pathological JPEG with thousands of tiny metadata segments before SOF:
+  // fail closed on attachments rather than decode without knowing dimensions.
+  if (steps >= 2_048 && offset + 4 <= blob.size) {
+    return { width: MAX_SOURCE_EDGE + 1, height: MAX_SOURCE_EDGE + 1 }
   }
   return null
 }

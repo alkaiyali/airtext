@@ -11,23 +11,25 @@ interface HostPairingProps {
   status: RoomStatus
   /** The relay's or client's explanation when the room could not be opened. */
   errorMessage?: string
+  /** Transient relay notice, e.g. a retried device_in_use/room_full refusal. */
+  notice?: string
   onRetry: () => void
   onReset: () => void
 }
 
 // The status pill already says "Waiting for phone"; this line says what comes
 // next, or what went wrong.
-function waitCopy(status: RoomStatus, errorMessage: string): string {
+function waitCopy(status: RoomStatus, errorMessage: string, notice: string): string {
   if (status === 'waiting') return 'Keep this tab open. Next, you’ll compare a match code on both screens.'
-  if (status === 'reconnecting') return errorMessage || 'Connection lost. Reconnecting…'
-  if (status === 'error' && errorMessage) return errorMessage
-  if (status === 'error' || status === 'disconnected') {
-    return 'Couldn’t reach the room. Check your connection, then Retry — or Start over with a new room.'
+  if (status === 'reconnecting') return notice || errorMessage || 'Connection lost. Reconnecting…'
+  if (status === 'error') return notice || errorMessage || 'Couldn’t reach the room. Check your connection, then Retry — or Start over with a new room.'
+  if (status === 'disconnected') {
+    return notice || errorMessage || 'Couldn’t reach the room. Check your connection, then Retry — or Start over with a new room.'
   }
   return 'Opening the room…'
 }
 
-export function HostPairing({ code, status, errorMessage = '', onRetry, onReset }: HostPairingProps) {
+export function HostPairing({ code, status, errorMessage = '', notice = '', onRetry, onReset }: HostPairingProps) {
   const [qrData, setQrData] = useState('')
   const [qrError, setQrError] = useState('')
   const [copied, setCopied] = useState(false)
@@ -104,7 +106,7 @@ export function HostPairing({ code, status, errorMessage = '', onRetry, onReset 
       </div>
       <p className={failed ? 'pairing-wait is-error' : 'pairing-wait'} role={failed ? 'alert' : undefined}>
         {waiting && status !== 'waiting' ? <span className="pulse-dot" aria-hidden="true" /> : null}
-        {waitCopy(status, errorMessage)}
+        {waitCopy(status, errorMessage, notice)}
       </p>
       <TrustSteps compact />
       <p className="micro-copy">The room closes 30 minutes after both devices leave.</p>

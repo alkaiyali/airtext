@@ -70,14 +70,16 @@ function loadSavedRoom(): SavedRoom | null {
 }
 
 function saveRoom(code: string, device: DeviceKind, paired = false): void {
-  try {
-    let wasPaired = paired
-    if (!wasPaired) {
-      // Reconnecting/saving the same saved room must not erase the fact that
-      // a peer was already present earlier.
+  let wasPaired = paired
+  if (!wasPaired) {
+    // Reconnecting/saving the same saved room must not erase the fact that a
+    // peer was already present earlier. Corrupt JSON must not block saving.
+    try {
       const previous = JSON.parse(localStorage.getItem(ROOM_KEY) ?? 'null') as Partial<SavedRoom> | null
       if (previous && previous.code === code && previous.device === device && previous.paired === true) wasPaired = true
-    }
+    } catch { /* corrupt/blocked storage: start fresh below */ }
+  }
+  try {
     localStorage.setItem(ROOM_KEY, JSON.stringify({ code, device, ts: Date.now(), paired: wasPaired } satisfies SavedRoom))
   } catch { /* private mode */ }
 }
@@ -480,7 +482,7 @@ function App() {
     try { localStorage.setItem(AUTO_COPY_KEY, next ? '1' : '0') } catch { /* private mode */ }
   }
 
-  function reset(): void {
+  function reset(options: { wipeHistory?: boolean } = {}): void {
     // Do not leave the room's bearer code (inside its resume token key) in
     // sessionStorage after the user explicitly leaves.
     try {
@@ -521,9 +523,13 @@ function App() {
     setHistoryQuery('')
     setBoundaryNonce((nonce) => nonce + 1)
     clearSavedRoom()
-    // Leaving is the documented way to hand a device over safely: wipe this
-    // browser's local history for every room (including hidden older rooms).
-    void clearHistory()
+    if (options.wipeHistory) {
+      // Explicitly leaving the workspace is the documented way to hand a
+      // device over safely: wipe this browser's local history for every room
+      // (including hidden older rooms). Pairing-screen navigation must not
+      // destroy unrelated history.
+      void clearHistory().catch(() => undefined)
+    }
     if (window.location.search || window.location.hash) window.history.replaceState({}, '', window.location.pathname)
   }
 
@@ -673,7 +679,7 @@ function App() {
             {/* No onReset: Leave beside it already does that, and the duplicate overflowed phone widths. */}
             <ConnectionStatus status={status} device={device ?? 'desktop'} onRetry={retry} />
             {themeButton()}
-            <button className="secondary-button" type="button" onClick={reset}>Leave</button>
+            <button className="secondary-button" type="button" onClick={() => reset({ wipeHistory: true })}>Leave</button>
           </div>
         </header>
         <div className="room-bar">
@@ -691,7 +697,7 @@ function App() {
         {status === 'error' || status === 'disconnected' ? (
           <p className="join-hint" role="alert">
             {statusMessage || 'This connection can\u2019t recover on its own.'} Your draft below is kept while you decide.
-            <button className="text-button" type="button" onClick={reset}>Start over with a new room</button>
+            <button className="text-button" type="button" onClick={() => reset({ wipeHistory: true })}>Start over with a new room</button>
           </p>
         ) : status === 'reconnecting' ? (
           <p className="join-hint" role="status">
@@ -764,16 +770,16 @@ function App() {
         <span className="wordmark">airtext<span aria-hidden="true">·</span></span>
         <div className="app-header-actions">{themeButton()}</div>
       </header>
-      <PairingBoundary key={`${device ?? 'chooser'}-${boundaryNonce}`} onReset={reset}>
+      <PairingBoundary key={`${device ?? 'chooser'}-${boundaryNonce}`} onReset={() => reset()}>
         <Suspense fallback={<p className="lede screen">Loading…</p>}>
           {device === null
             ? <ModeChooser preferred={preferred} onChoose={(next) => { if (next === 'desktop') startHosting(); else setDevice(next) }} />
             : device === 'desktop'
-              ? <HostPairing code={hostCode} status={status} errorMessage={statusMessage} onRetry={retry} onReset={reset} />
-              : <JoinScanner status={status} initialCode={initialInvite} errorMessage={statusMessage} onRetry={retry} onConnect={(code) => connect(code, 'phone')} onReset={reset} />}
+              ? <HostPairing code={hostCode} status={status} errorMessage={statusMessage} notice={notice} onRetry={retry} onReset={() => reset()} />
+              : <JoinScanner status={status} initialCode={initialInvite} errorMessage={statusMessage} notice={notice} onRetry={retry} onConnect={(code) => connect(code, 'phone')} onReset={() => reset()} />}
         </Suspense>
       </PairingBoundary>
-      {device !== null && !showWorkspace ? <button className="back-button" type="button" onClick={reset}><ArrowLeftIcon /> Choose another device</button> : null}
+      {device !== null && !showWorkspace ? <button className="back-button" type="button" onClick={() => reset()}><ArrowLeftIcon /> Choose another device</button> : null}
     </main>
   )
 }

@@ -9,6 +9,8 @@ interface JoinScannerProps {
   status: RoomStatus
   initialCode?: string
   errorMessage?: string
+  /** Transient relay notice, e.g. a retried device_in_use/room_full refusal. */
+  notice?: string
   onRetry: () => void
   onConnect: (code: string) => void
   onReset: () => void
@@ -53,7 +55,7 @@ function cameraFailureCopy(failure: QrScanFailure): string {
   }
 }
 
-export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, onConnect, onReset }: JoinScannerProps) {
+export function JoinScanner({ status, initialCode = '', errorMessage, notice = '', onRetry, onConnect, onReset }: JoinScannerProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -92,11 +94,11 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
   // the user can try another code instead of facing a dead preview.
   useEffect(() => {
     if (!accepted) return
-    if (status !== 'error' && status !== 'disconnected') return
-    // Forget the failed code too, or rescanning the same QR would be treated
-    // as a duplicate of the previous attempt and stop the camera without
-    // joining (same for the manual form).
-    lastJoinedRef.current = ''
+    if (status !== 'error' && status !== 'disconnected' && status !== 'reconnecting') return
+    // The accepted join did not stick (room limit, busy room, offline): bring
+    // the camera back so the user can scan another code. lastJoinedRef stays
+    // set so the same QR in view does not auto-retry the failed room in a loop
+    // (the Retry control and automatic backoff handle that).
     // The connection outcome is external state; resetting the camera/scan UI
     // in response is the intended sync here.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -148,8 +150,15 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
           return false
         }
         setCodeError('')
-        const failed = statusRef.current === 'error' || statusRef.current === 'disconnected'
-        if (parsed === lastJoinedRef.current && !failed) return true
+        if (parsed === lastJoinedRef.current) {
+          const current = statusRef.current
+          if (current === 'error' || current === 'disconnected' || current === 'reconnecting' || current === 'connecting') {
+            // This room is already being retried or failed; keep the camera
+            // alive without auto-repeating the join request.
+            return false
+          }
+          return true
+        }
         // A scanned link from another origin (any sticker QR) must not join
         // silently: show where it wants to take this phone first.
         const foreign = foreignOrigin(text)
@@ -234,7 +243,7 @@ export function JoinScanner({ status, initialCode = '', errorMessage, onRetry, o
 
   const manualMode = showManual || cameraFailure !== null
   const retryable = !cameraFailure || RETRYABLE_CAMERA_FAILURES.has(cameraFailure.kind)
-  const panelError = codeError || errorMessage || ''
+  const panelError = codeError || notice || errorMessage || ''
   const showPeerHint = peerHint && (status === 'connecting' || status === 'waiting')
 
   return (
